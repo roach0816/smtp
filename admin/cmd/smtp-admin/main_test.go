@@ -142,7 +142,7 @@ func TestCountProcessedMessages(t *testing.T) {
 
 func TestTemplatesRender(t *testing.T) {
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.7.0-test" },
+		"appVersion":    func() string { return "0.7.1-test" },
 		"formatTime":    func(int64) string { return "now" },
 		"formatBytes":   formatBytes,
 		"recipientList": func([]queueRecipient) string { return "recipient@example.com" },
@@ -397,7 +397,7 @@ func TestWriteUIPreview(t *testing.T) {
 		t.Skip("SMTP_ADMIN_PREVIEW_DIR is not set")
 	}
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.7.0-preview" },
+		"appVersion":    func() string { return "0.7.1-preview" },
 		"formatTime":    func(int64) string { return "2026-07-21 09:45 EDT" },
 		"formatBytes":   formatBytes,
 		"recipientList": func(recipients []queueRecipient) string { return recipients[0].Address },

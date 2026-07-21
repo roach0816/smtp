@@ -1,7 +1,6 @@
 # Rancher Fleet turns this local Helm chart into one bundle.
 # Cluster selection belongs in the Rancher GitRepo target configuration.
 defaultNamespace: smtp
-namespace: smtp
 
 helm:
   releaseName: smtp-relay
@@ -9,4 +8,3 @@ helm:
   # incomplete initial rollout must not be atomically removed by Helm.
   atomic: false
   timeoutSeconds: 300
-

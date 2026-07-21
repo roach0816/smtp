@@ -2,7 +2,7 @@
 
 This repository deploys a Postfix-to-Amazon-SES relay through Rancher
 Continuous Delivery (Fleet), together with a small local administration UI.
-The current application release is **0.7.0**.
+The current application release is **0.7.1**.
 The UI provides:
 
 1. A first-run configuration wizard and ongoing configuration editor.
@@ -34,7 +34,7 @@ external identity provider, analytics, or telemetry.
 - Admin Service: `LoadBalancer`, HTTP/TCP 80 redirecting to HTTPS/TCP 443
 - Queue: 1 Gi persistent volume
 - Postfix image: `boky/postfix:5.1.0`, including native ARM64 support
-- Admin image: `ghcr.io/roach0816/smtp-admin:0.7.0`
+- Admin image: `ghcr.io/roach0816/smtp-admin:0.7.1`
 
 The pinned upstream Postfix chart is vendored at
 `deploy/smtp/charts/mail-5.1.0.tgz`. Rancher Fleet requires local Helm-chart
@@ -76,7 +76,7 @@ Pushing the `admin/` directory to `main` starts
 ARM64/AMD64 image to:
 
 ```text
-ghcr.io/roach0816/smtp-admin:0.7.0
+ghcr.io/roach0816/smtp-admin:0.7.1
 ```
 
 Before deploying, confirm the workflow completed and make the GHCR package
@@ -162,8 +162,11 @@ Push the repository, then in Rancher:
 3. Open **Git Repos** and choose **Add Repository**.
 4. Enter this repository's clone URL and the `main` revision.
 5. Add the path `deploy/smtp`.
-6. Target only the intended K3s cluster.
-7. Create the GitRepo.
+6. Leave **Target Namespace** empty. The bundle's `defaultNamespace: smtp`
+   places namespaced resources correctly while allowing its read-only
+   ClusterIssuer discovery Role and binding.
+7. Target only the intended K3s cluster.
+8. Create the GitRepo.
 
 On the initial deployment, Postfix intentionally cannot complete startup
 because no allowed sender domains exist yet. Its Secret references are
@@ -264,9 +267,10 @@ the root value. Run this before committing a release:
 ```
 
 The image workflow runs the same check and refuses to publish mismatched or
-malformed versions. Release `0.7.0` is a MINOR increment from `0.6.0`. It adds
-automatic discovery and readiness-aware selection of ACME Issuers while
-preserving the web-managed certificate workflow and existing configuration.
+malformed versions. Release `0.7.1` is a FIX increment from `0.7.0`. It allows
+the read-only ClusterIssuer discovery resources to pass Fleet's post-render
+validation by using `defaultNamespace` without the restrictive `namespace`
+override.
 
 ## Operations
 
