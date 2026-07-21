@@ -1,0 +1,67 @@
+{{define "queue"}}
+{{template "head" .}}
+<section>
+  <div class="title-row">
+    <div>
+      <p class="eyebrow">Postfix</p>
+      <h1>Mail queue</h1>
+    </div>
+    <form method="post" action="/queue/flush">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <button type="submit">Flush queue</button>
+    </form>
+  </div>
+  {{template "alerts" .}}
+  {{if .QueueError}}<div class="alert warning" role="status">{{.QueueError}}</div>{{end}}
+
+  <div class="stats">
+    <article><strong>{{.QueueCount}}</strong><span>Messages</span></article>
+    <article><strong>{{formatBytes .QueueBytes}}</strong><span>Queued data</span></article>
+    <article><strong>{{.Deferred}}</strong><span>Deferred</span></article>
+  </div>
+
+  {{if .Queue}}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>ID / state</th><th>Sender → recipients</th><th>Age</th><th>Size</th><th>Actions</th></tr>
+      </thead>
+      <tbody>
+      {{range .Queue}}
+        <tr>
+          <td><code>{{.QueueID}}</code><br><span class="badge">{{.QueueName}}</span></td>
+          <td>
+            <strong>{{if .Sender}}{{.Sender}}{{else}}&lt;empty sender&gt;{{end}}</strong>
+            <div class="recipient">{{recipientList .Recipients}}</div>
+            {{with delayReason .Recipients}}<div class="delay">{{.}}</div>{{end}}
+          </td>
+          <td class="nowrap">{{formatTime .ArrivalTime}}</td>
+          <td class="nowrap">{{formatBytes .MessageSize}}</td>
+          <td>
+            <form method="post" action="/queue/action" class="queue-actions">
+              <input type="hidden" name="csrf" value="{{$.CSRF}}">
+              <input type="hidden" name="queue_id" value="{{.QueueID}}">
+              {{if eq .QueueName "hold"}}
+              <button name="action" value="release" type="submit">Release</button>
+              {{else}}
+              <button name="action" value="hold" type="submit">Hold</button>
+              {{end}}
+              <button name="action" value="requeue" type="submit">Requeue</button>
+              <button class="danger needs-confirm" data-confirm="Permanently delete message {{.QueueID}} from the queue?" name="action" value="delete" type="submit">Delete</button>
+            </form>
+          </td>
+        </tr>
+      {{end}}
+      </tbody>
+    </table>
+  </div>
+  {{else if not .QueueError}}
+  <div class="empty-state">
+    <h2>The queue is empty</h2>
+    <p>Postfix has no messages waiting for delivery.</p>
+  </div>
+  {{end}}
+</section>
+{{template "foot" .}}
+{{end}}
+

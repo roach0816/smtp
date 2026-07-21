@@ -1,0 +1,101 @@
+{{define "head"}}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{{.Title}} · SMTP Relay</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+<header class="site-header">
+  <a class="brand" href="/">SMTP Relay</a>
+  {{if .Authenticated}}
+  <nav>
+    <a href="/queue">Queue</a>
+    <a href="/config">Configuration</a>
+    <form method="post" action="/logout" class="inline-form">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <button class="link-button" type="submit">Sign out</button>
+    </form>
+  </nav>
+  {{end}}
+</header>
+<main class="container">
+{{end}}
+
+{{define "foot"}}
+</main>
+<footer>Local administration interface · no telemetry or external assets</footer>
+</body>
+</html>
+{{end}}
+
+{{define "alerts"}}
+{{if .Error}}<div class="alert error" role="alert">{{.Error}}</div>{{end}}
+{{if .Notice}}<div class="alert success" role="status">{{.Notice}}</div>{{end}}
+{{end}}
+
+{{define "smtp_fields"}}
+<fieldset>
+  <legend>Relay identity</legend>
+  <div class="grid two">
+    <label>Postfix hostname
+      <input name="hostname" value="{{.Config.Hostname}}" required autocomplete="off" placeholder="smtp.example.com">
+    </label>
+    <label>Time zone
+      <input name="timezone" value="{{.Config.Timezone}}" required autocomplete="off" placeholder="America/New_York">
+    </label>
+  </div>
+</fieldset>
+
+<fieldset>
+  <legend>Amazon SES relay</legend>
+  <label>Relay host
+    <input name="relay_host" value="{{.Config.RelayHost}}" required autocomplete="off" placeholder="[email-smtp.us-east-1.amazonaws.com]:587">
+  </label>
+  <div class="grid two">
+    <label>SES SMTP username
+      <input name="relay_username" value="{{.Config.RelayUsername}}" required autocomplete="off" spellcheck="false">
+    </label>
+    <label>SES SMTP password
+      <input type="password" name="relay_password" {{if not .Configured}}required{{end}} autocomplete="new-password">
+      {{if .Configured}}<small>Leave blank to keep the current password.</small>{{end}}
+    </label>
+  </div>
+  <label>TLS security level
+    <select name="tls_security_level">
+      <option value="encrypt" {{if eq .Config.TLSSecurityLevel "encrypt"}}selected{{end}}>Require encryption</option>
+      <option value="may" {{if eq .Config.TLSSecurityLevel "may"}}selected{{end}}>Use TLS when available</option>
+    </select>
+  </label>
+</fieldset>
+
+<fieldset>
+  <legend>Relay policy</legend>
+  <label>Allowed sender domains
+    <textarea name="allowed_sender_domains" rows="2" required spellcheck="false">{{.Config.AllowedSenderDomains}}</textarea>
+    <small>Space-separated domains. Only these From domains may relay.</small>
+  </label>
+  <label>Trusted client networks
+    <textarea name="my_networks" rows="3" required spellcheck="false">{{.Config.MyNetworks}}</textarea>
+    <small>Private or loopback CIDRs only, separated by spaces.</small>
+  </label>
+</fieldset>
+
+<details>
+  <summary>Advanced Postfix settings</summary>
+  <div class="details-body">
+    <label>Recipient restrictions
+      <input name="recipient_restrictions" value="{{.Config.RecipientRestrictions}}" required spellcheck="false">
+    </label>
+    <label>Container log format
+      <select name="log_format">
+        <option value="json" {{if eq .Config.LogFormat "json"}}selected{{end}}>JSON</option>
+        <option value="plain" {{if eq .Config.LogFormat "plain"}}selected{{end}}>Plain text</option>
+      </select>
+    </label>
+  </div>
+</details>
+{{end}}

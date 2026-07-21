@@ -1,0 +1,29 @@
+{{define "setup"}}
+{{template "head" .}}
+<section class="narrow">
+  <p class="eyebrow">First run</p>
+  <h1>Configure your SMTP relay</h1>
+  <p class="lede">These settings are written to Kubernetes Secrets in the cluster. None of the submitted values are committed to Git.</p>
+  {{template "alerts" .}}
+  <form method="post" action="/setup" class="stack">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <fieldset>
+      <legend>Administrator</legend>
+      <p class="muted">There is no username. Choose a password of at least 12 characters.</p>
+      <div class="grid two">
+        <label>Administrator password
+          <input type="password" name="admin_password" minlength="12" maxlength="256" required autocomplete="new-password">
+        </label>
+        <label>Confirm password
+          <input type="password" name="admin_password_confirm" minlength="12" maxlength="256" required autocomplete="new-password">
+        </label>
+      </div>
+    </fieldset>
+    {{template "smtp_fields" .}}
+    <div class="actions">
+      <button class="primary" type="submit">Save and start relay</button>
+    </div>
+  </form>
+</section>
+{{template "foot" .}}
+{{end}}

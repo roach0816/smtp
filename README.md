@@ -1,1 +1,216 @@
-This is only a README file.
+# SMTP relay on K3s with local administration
+
+This repository deploys a Postfix-to-Amazon-SES relay through Rancher
+Continuous Delivery (Fleet), together with a small local administration UI.
+The UI provides:
+
+1. A first-run configuration wizard and ongoing configuration editor.
+2. Postfix queue visibility and controls to flush, hold, release, requeue, or
+   delete individual messages.
+
+No SMTP configuration, SES credential, or administrator password is committed
+to Git. The wizard stores runtime values in Kubernetes Secrets inside the
+`smtp` namespace.
+
+## Lightweight design
+
+The admin application is a dependency-free Go binary of about 8 MiB. Its
+container is based on the same `boky/postfix:5.1.0` image as the relay, so K3s
+reuses almost all image layers already present on each node. Its default
+resource request is 10 millicores and 24 MiB of memory.
+
+The admin container runs as a sidecar in the single Postfix pod. Both
+containers mount the same queue volume, allowing the UI to use Postfix's own
+`postqueue` and `postsuper` tools. There is no database, JavaScript framework,
+external identity provider, analytics, or telemetry.
+
+## What is deployed
+
+- Namespace: `smtp`
+- Helm release and StatefulSet: `smtp-relay`
+- SMTP Service: `LoadBalancer`, TCP/25 externally to TCP/587 in Postfix
+- Admin Service: `LoadBalancer`, HTTPS/TCP 8443
+- Queue: 1 Gi persistent volume
+- Postfix image: `boky/postfix:5.1.0`, including native ARM64 support
+- Admin image: `ghcr.io/roach0816/smtp-admin:0.2.0`
+
+Both LoadBalancer Services accept only RFC1918 source ranges. Narrow those
+ranges to the actual LAN subnet in
+[`deploy/smtp/values.yaml`](deploy/smtp/values.yaml) when practical. Never
+port-forward either service from the public Internet.
+
+## Secrets created by the interface
+
+| Secret | Contents |
+| --- | --- |
+| `smtp-runtime-config` | Relay host, SES SMTP credentials, hostname, domains, networks, TLS policy, timezone, and log format |
+| `smtp-admin-auth` | Salted PBKDF2-SHA256 administrator password hash |
+| `smtp-admin-tls` | Auto-generated private key and self-signed HTTPS certificate |
+
+The SMTP Secret is imported as Postfix environment variables when the pod
+starts. Saving configuration recreates the pod so Postfix receives the new
+values. Sessions are intentionally memory-only, so a restart signs the
+administrator out.
+
+Kubernetes Secrets prevent values from being stored in this repository, but
+they are not automatically encrypted in every cluster datastore. Consider
+enabling [K3s secrets encryption](https://docs.k3s.io/security/secrets-encryption).
+
+## 1. Rotate the previously shared SES credential
+
+The SES SMTP username/access-key ID from the original Compose file was shared
+in plaintext. Disable/delete it in AWS and create new **SES SMTP credentials
+for us-east-1**. An SES SMTP password is not the same as an AWS secret access
+key.
+
+## 2. Build the admin image
+
+Pushing the `admin/` directory to `main` starts
+[the image workflow](.github/workflows/admin-image.yml). It publishes an
+ARM64/AMD64 image to:
+
+```text
+ghcr.io/roach0816/smtp-admin:0.2.0
+```
+
+Before deploying, confirm the workflow completed and make the GHCR package
+public. If it must remain private, create a registry pull Secret in the `smtp`
+namespace and add it under `mail.imagePullSecrets` in
+`deploy/smtp/values.yaml`.
+
+## 3. Review storage and local network ranges
+
+The chart uses the cluster's default StorageClass. Standard K3s normally uses
+`local-path`; this keeps queued mail across pod restarts but pins the volume
+and pod to one Pi. If that node is unavailable, the relay cannot fail over.
+
+If a replicated StorageClass such as Longhorn is installed, set it before the
+first deployment:
+
+```yaml
+mail:
+  persistence:
+    storageClass: longhorn
+```
+
+K3s ServiceLB reserves TCP/25 and TCP/8443 on eligible nodes. Verify those
+ports are free. To restrict the services to selected nodes, configure a K3s
+ServiceLB node pool and add matching `svccontroller.k3s.cattle.io/lbpool`
+labels to both Services in the chart values/templates.
+
+## 4. Add the repository to Rancher Continuous Delivery
+
+Push the repository, then in Rancher:
+
+1. Open **Continuous Delivery**.
+2. Select `fleet-default` for a downstream cluster or `fleet-local` if this is
+   Rancher's local cluster.
+3. Open **Git Repos** and choose **Add Repository**.
+4. Enter this repository's clone URL and the `main` revision.
+5. Add the path `deploy/smtp`.
+6. Target only the intended K3s cluster.
+7. Create the GitRepo.
+
+On the initial deployment, Postfix intentionally cannot complete startup
+because no allowed sender domains exist yet. Its Secret references are
+optional during this bootstrap state, so the admin sidecar still starts. The
+admin Service deliberately publishes the not-yet-ready pod so the wizard
+remains accessible. The Fleet bundle becomes Ready after the wizard saves
+configuration and restarts the pod.
+
+## 5. Complete the first-run wizard
+
+Open the interface through any eligible K3s node:
+
+```text
+https://<k3s-node-ip>:8443
+```
+
+The UI generates and persists a self-signed certificate. The browser will
+display a trust warning unless the certificate is replaced with one signed by
+your local certificate authority. The connection is still encrypted.
+
+The wizard requests:
+
+- An administrator password of at least 12 characters; there is no username.
+- Postfix hostname and timezone.
+- Amazon SES relay hostname, SMTP username, and SMTP password.
+- Allowed sender domains.
+- Trusted private client networks.
+- TLS, recipient restriction, and logging settings.
+
+The defaults match the previous relay, but nothing becomes active until the
+form is submitted. After saving, wait about 15 seconds and sign in again.
+
+## 6. Verify and cut over DNS
+
+Check the completed rollout and Services:
+
+```sh
+kubectl -n smtp rollout status statefulset/smtp-relay
+kubectl -n smtp get pods,pvc,service
+kubectl -n smtp logs statefulset/smtp-relay -c mail --tail=100
+kubectl -n smtp logs statefulset/smtp-relay -c smtp-admin --tail=100
+nc -vz '<one-k3s-node-ip>' 25
+```
+
+Send a real test from an allowed domain to an SES-permitted recipient. SES
+sandbox accounts require verified recipients:
+
+```sh
+swaks --server '<one-k3s-node-ip>' --port 25 \
+  --from 'test@roach3s.com' --to '<verified-recipient@example.com>' \
+  --header 'Subject: K3s SMTP relay test' \
+  --body 'Postfix on K3s relayed this message through Amazon SES.'
+```
+
+Confirm successful SES delivery in the Postfix log and in the Queue page.
+Then point `smtp.roach3s.com` at one or more K3s node addresses. Keep the old
+Docker relay available until the DNS TTL expires and clients are verified.
+
+## Security boundaries
+
+- The admin Service and SMTP Service are limited to private source CIDRs at the
+  LoadBalancer.
+- The admin interface uses HTTPS, HttpOnly/SameSite/Secure session cookies,
+  CSRF tokens, login throttling, and no username.
+- Queue commands and identifiers are strictly allow-listed; arbitrary shell
+  commands cannot be submitted through the UI.
+- The service account is namespace-scoped. Reads and updates are limited to
+  the three application Secrets, and pod deletion is limited to
+  `smtp-relay-0`. Kubernetes cannot restrict a Secret `create` request by
+  resource name, so create permission applies to the otherwise dedicated
+  `smtp` namespace.
+- The admin sidecar must run as root because `postsuper` requires queue-owner
+  privileges. It drops Linux capabilities, disallows privilege escalation,
+  and uses a read-only root filesystem.
+
+LAN-only is not a substitute for a firewall. Do not publish ports 25 or 8443
+through a router, public load balancer, tunnel, or reverse proxy without
+adding an appropriate security layer.
+
+## Operations
+
+The Queue page refreshes on request and supports message-level management.
+Equivalent CLI operations remain available:
+
+```sh
+# Follow Postfix logs
+kubectl -n smtp logs -f statefulset/smtp-relay -c mail
+
+# Inspect the queue
+kubectl -n smtp exec smtp-relay-0 -c mail -- mailq
+
+# Flush queued mail
+kubectl -n smtp exec smtp-relay-0 -c mail -- postfix flush
+```
+
+Watchtower is not used. Upgrade the pinned Postfix chart/image and admin image
+tags through Git, then allow Fleet to reconcile them.
+
+## References
+
+- [Rancher Continuous Delivery overview](https://ranchermanager.docs.rancher.com/integrations-in-rancher/fleet/overview)
+- [Fleet Git repository contents](https://fleet.rancher.io/explanations/gitrepo-content)
+- [K3s ServiceLB networking](https://docs.k3s.io/networking/networking-services#service-load-balancer)
+- [`boky/postfix` configuration and Helm chart](https://github.com/bokysan/docker-postfix)

@@ -1,0 +1,29 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: smtp-relay-admin
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "smtp-relay.labels" . | nindent 4 }}
+    {{- with .Values.adminService.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .Values.adminService.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.adminService.type }}
+  externalTrafficPolicy: {{ .Values.adminService.externalTrafficPolicy }}
+  # The wizard must remain reachable while the Postfix container is waiting for
+  # the runtime Secret and the pod is consequently not Ready.
+  publishNotReadyAddresses: true
+  loadBalancerSourceRanges:
+    {{- toYaml .Values.adminService.loadBalancerSourceRanges | nindent 4 }}
+  ports:
+    - name: https-admin
+      port: {{ .Values.adminService.port }}
+      targetPort: smtp-admin
+      protocol: TCP
+  selector:
+    {{- include "smtp-relay.selectorLabels" . | nindent 4 }}

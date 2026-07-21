@@ -1,0 +1,17 @@
+{{define "login"}}
+{{template "head" .}}
+<section class="login-card">
+  <p class="eyebrow">Local administration</p>
+  <h1>SMTP Relay</h1>
+  <p class="muted">Enter the administrator password. No username is required.</p>
+  {{template "alerts" .}}
+  <form method="post" action="/login" class="stack">
+    <label>Password
+      <input type="password" name="password" required autofocus autocomplete="current-password">
+    </label>
+    <button class="primary" type="submit">Sign in</button>
+  </form>
+</section>
+{{template "foot" .}}
+{{end}}
+

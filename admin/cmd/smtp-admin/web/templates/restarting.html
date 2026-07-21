@@ -1,0 +1,12 @@
+{{define "restarting"}}
+{{template "head" .}}
+<section class="login-card center">
+  <div class="status-dot"></div>
+  <h1>{{.Title}}</h1>
+  <p>{{.Notice}}</p>
+  <p class="muted">Wait about 15 seconds, then refresh this page and sign in.</p>
+  <a class="button primary" href="/login">Return to sign in</a>
+</section>
+{{template "foot" .}}
+{{end}}
+

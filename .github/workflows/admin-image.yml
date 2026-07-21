@@ -1,0 +1,45 @@
+name: Build SMTP admin image
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - admin/**
+      - .github/workflows/admin-image.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: admin/go.mod
+          cache: false
+      - name: Test admin application
+        working-directory: admin
+        run: go test ./...
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: admin
+          file: admin/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/roach0816/smtp-admin:0.2.0
+            ghcr.io/roach0816/smtp-admin:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

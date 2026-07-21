@@ -1,0 +1,7 @@
+# Never commit local credential manifests or environment files.
+*.secret.yaml
+*.secrets.yaml
+.env
+.env.*
+!.env.example
+deploy/smtp/charts/

@@ -1,0 +1,1154 @@
+package main
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"embed"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"html/template"
+	"io"
+	"io/fs"
+	"log"
+	"math/big"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"os/signal"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	passwordIterations = 600_000
+	sessionLifetime    = 8 * time.Hour
+	commandTimeout     = 15 * time.Second
+)
+
+var (
+	domainPattern   = regexp.MustCompile(`(?i)^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$`)
+	hostnamePattern = regexp.MustCompile(`(?i)^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+	timezonePattern = regexp.MustCompile(`^[A-Za-z0-9_+./-]{1,80}$`)
+	restrictPattern = regexp.MustCompile(`^[A-Za-z0-9_, ]{1,500}$`)
+	queueIDPattern  = regexp.MustCompile(`^[A-Za-z0-9]{5,64}$`)
+)
+
+//go:embed web/templates/*.html web/static/*
+var webFiles embed.FS
+
+type app struct {
+	kube          *kubeClient
+	templates     *template.Template
+	configSecret  string
+	authSecret    string
+	tlsSecret     string
+	podName       string
+	sessions      *sessionStore
+	loginAttempts *attemptStore
+}
+
+type smtpConfig struct {
+	Timezone              string
+	Hostname              string
+	RelayHost             string
+	RelayUsername         string
+	RelayPassword         string
+	AllowedSenderDomains  string
+	MyNetworks            string
+	RecipientRestrictions string
+	TLSSecurityLevel      string
+	LogFormat             string
+}
+
+type pageData struct {
+	Title         string
+	CSRF          string
+	Error         string
+	Notice        string
+	Config        smtpConfig
+	Configured    bool
+	Queue         []queueMessage
+	QueueError    string
+	QueueCount    int
+	QueueBytes    int64
+	Deferred      int
+	AdminPort     string
+	ShowSecrets   bool
+	Authenticated bool
+}
+
+type queueMessage struct {
+	QueueName   string           `json:"queue_name"`
+	QueueID     string           `json:"queue_id"`
+	ArrivalTime int64            `json:"arrival_time"`
+	MessageSize int64            `json:"message_size"`
+	Sender      string           `json:"sender"`
+	Recipients  []queueRecipient `json:"recipients"`
+}
+
+type queueRecipient struct {
+	Address     string `json:"address"`
+	DelayReason string `json:"delay_reason"`
+}
+
+func main() {
+	logger := log.New(os.Stdout, "smtp-admin: ", log.LstdFlags|log.LUTC)
+	kube, err := newInClusterKubeClient()
+	if err != nil {
+		logger.Fatalf("initialize Kubernetes client: %v", err)
+	}
+
+	funcs := template.FuncMap{
+		"formatTime": func(epoch int64) string {
+			if epoch == 0 {
+				return "Unknown"
+			}
+			return time.Unix(epoch, 0).Local().Format("2006-01-02 15:04:05 MST")
+		},
+		"formatBytes": formatBytes,
+		"recipientList": func(recipients []queueRecipient) string {
+			values := make([]string, 0, len(recipients))
+			for _, recipient := range recipients {
+				values = append(values, recipient.Address)
+			}
+			return strings.Join(values, ", ")
+		},
+		"delayReason": func(recipients []queueRecipient) string {
+			for _, recipient := range recipients {
+				if recipient.DelayReason != "" {
+					return recipient.DelayReason
+				}
+			}
+			return ""
+		},
+	}
+
+	templates, err := template.New("pages").Funcs(funcs).ParseFS(webFiles, "web/templates/*.html")
+	if err != nil {
+		logger.Fatalf("parse templates: %v", err)
+	}
+
+	a := &app{
+		kube:          kube,
+		templates:     templates,
+		configSecret:  envOr("CONFIG_SECRET", "smtp-runtime-config"),
+		authSecret:    envOr("AUTH_SECRET", "smtp-admin-auth"),
+		tlsSecret:     envOr("TLS_SECRET", "smtp-admin-tls"),
+		podName:       envOr("POD_NAME", "smtp-relay-0"),
+		sessions:      newSessionStore(),
+		loginAttempts: newAttemptStore(),
+	}
+	staticFiles, err := fs.Sub(webFiles, "web/static")
+	if err != nil {
+		logger.Fatalf("load static files: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", a.health)
+	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticFiles))))
+	mux.HandleFunc("GET /", a.home)
+	mux.HandleFunc("GET /setup", a.setupGet)
+	mux.HandleFunc("POST /setup", a.setupPost)
+	mux.HandleFunc("GET /login", a.loginGet)
+	mux.HandleFunc("POST /login", a.loginPost)
+	mux.HandleFunc("POST /logout", a.requireAuth(a.logoutPost))
+	mux.HandleFunc("GET /config", a.requireAuth(a.configGet))
+	mux.HandleFunc("POST /config", a.requireAuth(a.configPost))
+	mux.HandleFunc("GET /queue", a.requireAuth(a.queueGet))
+	mux.HandleFunc("POST /queue/flush", a.requireAuth(a.queueFlush))
+	mux.HandleFunc("POST /queue/action", a.requireAuth(a.queueAction))
+
+	server := &http.Server{
+		Addr:              envOr("LISTEN_ADDRESS", ":8443"),
+		Handler:           securityHeaders(mux),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+	}
+	certificate, err := a.ensureTLSCertificate(context.Background())
+	if err != nil {
+		logger.Fatalf("initialize HTTPS certificate: %v", err)
+	}
+	server.TLSConfig = &tls.Config{
+		Certificates: []tls.Certificate{certificate},
+		MinVersion:   tls.VersionTLS12,
+	}
+
+	go func() {
+		logger.Printf("listening with HTTPS on %s", server.Addr)
+		if err := server.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Fatalf("serve: %v", err)
+		}
+	}()
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	<-stop
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = server.Shutdown(ctx)
+}
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Strict-Transport-Security", "max-age=31536000")
+		if !strings.HasPrefix(r.URL.Path, "/static/") {
+			w.Header().Set("Cache-Control", "no-store")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (a *app) health(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, "ok\n")
+}
+
+func (a *app) home(w http.ResponseWriter, r *http.Request) {
+	configured, err := a.isConfigured(r.Context())
+	if err != nil {
+		a.render(w, "error", pageData{Title: "Unavailable", Error: "Could not read configuration: " + err.Error()}, http.StatusServiceUnavailable)
+		return
+	}
+	if !configured {
+		http.Redirect(w, r, "/setup", http.StatusSeeOther)
+		return
+	}
+	if _, ok := a.sessions.fromRequest(r); !ok {
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/queue", http.StatusSeeOther)
+}
+
+func (a *app) setupGet(w http.ResponseWriter, r *http.Request) {
+	configured, err := a.isConfigured(r.Context())
+	if err != nil {
+		a.render(w, "error", pageData{Title: "Unavailable", Error: "Could not check first-run state: " + err.Error()}, http.StatusServiceUnavailable)
+		return
+	}
+	if configured {
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return
+	}
+	csrf, err := randomToken(24)
+	if err != nil {
+		http.Error(w, "could not create setup token", http.StatusInternalServerError)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{Name: "smtp_setup_csrf", Value: csrf, Path: "/setup", HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode, MaxAge: 900})
+	a.render(w, "setup", pageData{Title: "First-run setup", Config: defaultConfig(), CSRF: csrf}, http.StatusOK)
+}
+
+func (a *app) setupPost(w http.ResponseWriter, r *http.Request) {
+	configured, err := a.isConfigured(r.Context())
+	if err != nil {
+		a.render(w, "error", pageData{Title: "Unavailable", Error: err.Error()}, http.StatusServiceUnavailable)
+		return
+	}
+	if configured {
+		http.Error(w, "first-run setup is already complete", http.StatusConflict)
+		return
+	}
+	if err := parseLimitedForm(w, r); err != nil {
+		return
+	}
+	if !validSetupCSRF(r) {
+		http.Error(w, "invalid setup request token", http.StatusForbidden)
+		return
+	}
+	config := configFromForm(r)
+	password := r.FormValue("admin_password")
+	if password != r.FormValue("admin_password_confirm") {
+		a.render(w, "setup", pageData{Title: "First-run setup", Config: config, Error: "The administrator passwords do not match.", CSRF: r.FormValue("csrf")}, http.StatusBadRequest)
+		return
+	}
+	if err := validatePassword(password); err != nil {
+		a.render(w, "setup", pageData{Title: "First-run setup", Config: config, Error: err.Error(), CSRF: r.FormValue("csrf")}, http.StatusBadRequest)
+		return
+	}
+	if err := validateConfig(config, true); err != nil {
+		a.render(w, "setup", pageData{Title: "First-run setup", Config: config, Error: err.Error(), CSRF: r.FormValue("csrf")}, http.StatusBadRequest)
+		return
+	}
+
+	hash, err := hashPassword(password)
+	if err != nil {
+		a.render(w, "error", pageData{Title: "Setup failed", Error: err.Error()}, http.StatusInternalServerError)
+		return
+	}
+	if err := a.kube.upsertSecret(r.Context(), a.configSecret, config.secretData(nil)); err != nil {
+		a.render(w, "setup", pageData{Title: "First-run setup", Config: config, Error: "Could not save SMTP configuration: " + err.Error(), CSRF: r.FormValue("csrf")}, http.StatusInternalServerError)
+		return
+	}
+	if err := a.kube.upsertSecret(r.Context(), a.authSecret, map[string][]byte{"ADMIN_PASSWORD_HASH": []byte(hash)}); err != nil {
+		a.render(w, "setup", pageData{Title: "First-run setup", Config: config, Error: "Could not save administrator password: " + err.Error(), CSRF: r.FormValue("csrf")}, http.StatusInternalServerError)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{Name: "smtp_setup_csrf", Value: "", Path: "/setup", HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode, MaxAge: -1})
+	a.render(w, "restarting", pageData{Title: "Setup complete", Notice: "Configuration saved. Postfix is restarting with the new settings."}, http.StatusOK)
+	a.restartPodSoon()
+}
+
+func (a *app) loginGet(w http.ResponseWriter, r *http.Request) {
+	configured, err := a.isConfigured(r.Context())
+	if err != nil {
+		a.render(w, "error", pageData{Title: "Unavailable", Error: err.Error()}, http.StatusServiceUnavailable)
+		return
+	}
+	if !configured {
+		http.Redirect(w, r, "/setup", http.StatusSeeOther)
+		return
+	}
+	if _, ok := a.sessions.fromRequest(r); ok {
+		http.Redirect(w, r, "/queue", http.StatusSeeOther)
+		return
+	}
+	a.render(w, "login", pageData{Title: "Sign in"}, http.StatusOK)
+}
+
+func (a *app) loginPost(w http.ResponseWriter, r *http.Request) {
+	if err := parseLimitedForm(w, r); err != nil {
+		return
+	}
+	remote := remoteHost(r)
+	if wait := a.loginAttempts.retryAfter(remote); wait > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
+		a.render(w, "login", pageData{Title: "Sign in", Error: "Too many failed attempts. Try again shortly."}, http.StatusTooManyRequests)
+		return
+	}
+	secret, _, err := a.kube.getSecret(r.Context(), a.authSecret)
+	if err != nil || !verifyPassword(string(secret["ADMIN_PASSWORD_HASH"]), r.FormValue("password")) {
+		a.loginAttempts.failed(remote)
+		time.Sleep(300 * time.Millisecond)
+		a.render(w, "login", pageData{Title: "Sign in", Error: "Invalid password."}, http.StatusUnauthorized)
+		return
+	}
+	a.loginAttempts.succeeded(remote)
+	token, err := a.sessions.create()
+	if err != nil {
+		http.Error(w, "could not create session", http.StatusInternalServerError)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     "smtp_admin_session",
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   int(sessionLifetime.Seconds()),
+	})
+	http.Redirect(w, r, "/queue", http.StatusSeeOther)
+}
+
+func (a *app) logoutPost(w http.ResponseWriter, r *http.Request) {
+	session, ok := a.sessions.fromRequest(r)
+	if !ok || !validCSRF(r, session) {
+		http.Error(w, "invalid request token", http.StatusForbidden)
+		return
+	}
+	a.sessions.destroy(r)
+	http.SetCookie(w, &http.Cookie{Name: "smtp_admin_session", Value: "", Path: "/", HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode, MaxAge: -1})
+	http.Redirect(w, r, "/login", http.StatusSeeOther)
+}
+
+func (a *app) configGet(w http.ResponseWriter, r *http.Request) {
+	session, _ := a.sessions.fromRequest(r)
+	secret, _, err := a.kube.getSecret(r.Context(), a.configSecret)
+	if err != nil {
+		a.render(w, "error", pageData{Title: "Configuration", Error: "Could not read SMTP configuration: " + err.Error(), CSRF: session.CSRF, Authenticated: true}, http.StatusServiceUnavailable)
+		return
+	}
+	a.render(w, "config", pageData{
+		Title:         "Configuration",
+		CSRF:          session.CSRF,
+		Notice:        r.URL.Query().Get("notice"),
+		Config:        configFromSecret(secret),
+		Configured:    true,
+		Authenticated: true,
+	}, http.StatusOK)
+}
+
+func (a *app) configPost(w http.ResponseWriter, r *http.Request) {
+	session, _ := a.sessions.fromRequest(r)
+	if err := parseLimitedForm(w, r); err != nil {
+		return
+	}
+	if !validCSRF(r, session) {
+		http.Error(w, "invalid request token", http.StatusForbidden)
+		return
+	}
+	existing, _, err := a.kube.getSecret(r.Context(), a.configSecret)
+	if err != nil {
+		a.render(w, "error", pageData{Title: "Configuration", Error: err.Error(), CSRF: session.CSRF, Authenticated: true}, http.StatusServiceUnavailable)
+		return
+	}
+	config := configFromForm(r)
+	if err := validateConfig(config, existing["RELAYHOST_PASSWORD"] == nil); err != nil {
+		a.render(w, "config", pageData{Title: "Configuration", Config: config, Error: err.Error(), CSRF: session.CSRF, Configured: true, Authenticated: true}, http.StatusBadRequest)
+		return
+	}
+
+	newPassword := r.FormValue("new_admin_password")
+	var newPasswordHash string
+	if newPassword != "" {
+		if newPassword != r.FormValue("new_admin_password_confirm") {
+			a.render(w, "config", pageData{Title: "Configuration", Config: config, Error: "The new administrator passwords do not match.", CSRF: session.CSRF, Configured: true, Authenticated: true}, http.StatusBadRequest)
+			return
+		}
+		if err := validatePassword(newPassword); err != nil {
+			a.render(w, "config", pageData{Title: "Configuration", Config: config, Error: err.Error(), CSRF: session.CSRF, Configured: true, Authenticated: true}, http.StatusBadRequest)
+			return
+		}
+		hash, err := hashPassword(newPassword)
+		if err != nil {
+			http.Error(w, "could not hash password", http.StatusInternalServerError)
+			return
+		}
+		newPasswordHash = hash
+	}
+
+	if err := a.kube.upsertSecret(r.Context(), a.configSecret, config.secretData(existing)); err != nil {
+		a.render(w, "config", pageData{Title: "Configuration", Config: config, Error: "Could not save configuration: " + err.Error(), CSRF: session.CSRF, Configured: true, Authenticated: true}, http.StatusInternalServerError)
+		return
+	}
+	if newPasswordHash != "" {
+		if err := a.kube.upsertSecret(r.Context(), a.authSecret, map[string][]byte{"ADMIN_PASSWORD_HASH": []byte(newPasswordHash)}); err != nil {
+			a.render(w, "config", pageData{Title: "Configuration", Config: config, Error: "SMTP settings were saved, but the administrator password could not be updated: " + err.Error(), CSRF: session.CSRF, Configured: true, Authenticated: true}, http.StatusInternalServerError)
+			return
+		}
+	}
+
+	a.render(w, "restarting", pageData{Title: "Configuration saved", Notice: "Postfix is restarting with the updated configuration."}, http.StatusOK)
+	a.restartPodSoon()
+}
+
+func (a *app) queueGet(w http.ResponseWriter, r *http.Request) {
+	session, _ := a.sessions.fromRequest(r)
+	messages, err := loadQueue(r.Context())
+	data := pageData{
+		Title:         "Mail queue",
+		CSRF:          session.CSRF,
+		Authenticated: true,
+		Notice:        r.URL.Query().Get("notice"),
+		Queue:         messages,
+		QueueCount:    len(messages),
+	}
+	if err != nil {
+		data.QueueError = err.Error()
+	}
+	for _, message := range messages {
+		data.QueueBytes += message.MessageSize
+		if strings.EqualFold(message.QueueName, "deferred") || hasDelay(message.Recipients) {
+			data.Deferred++
+		}
+	}
+	a.render(w, "queue", data, http.StatusOK)
+}
+
+func (a *app) queueFlush(w http.ResponseWriter, r *http.Request) {
+	session, _ := a.sessions.fromRequest(r)
+	if err := parseLimitedForm(w, r); err != nil {
+		return
+	}
+	if !validCSRF(r, session) {
+		http.Error(w, "invalid request token", http.StatusForbidden)
+		return
+	}
+	if output, err := runPostfixCommand(r.Context(), "postqueue", "-f"); err != nil {
+		http.Error(w, "flush failed: "+commandError(err, output), http.StatusInternalServerError)
+		return
+	}
+	redirectNotice(w, r, "/queue", "Queue flush requested.")
+}
+
+func (a *app) queueAction(w http.ResponseWriter, r *http.Request) {
+	session, _ := a.sessions.fromRequest(r)
+	if err := parseLimitedForm(w, r); err != nil {
+		return
+	}
+	if !validCSRF(r, session) {
+		http.Error(w, "invalid request token", http.StatusForbidden)
+		return
+	}
+	id := r.FormValue("queue_id")
+	if !queueIDPattern.MatchString(id) {
+		http.Error(w, "invalid queue identifier", http.StatusBadRequest)
+		return
+	}
+	flags := map[string]string{"delete": "-d", "hold": "-h", "release": "-H", "requeue": "-r"}
+	action := r.FormValue("action")
+	flag, ok := flags[action]
+	if !ok {
+		http.Error(w, "invalid queue action", http.StatusBadRequest)
+		return
+	}
+	if output, err := runPostfixCommand(r.Context(), "postsuper", flag, id); err != nil {
+		http.Error(w, action+" failed: "+commandError(err, output), http.StatusInternalServerError)
+		return
+	}
+	redirectNotice(w, r, "/queue", strings.ToUpper(action[:1])+action[1:]+" completed for "+id+".")
+}
+
+func (a *app) requireAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := a.sessions.fromRequest(r); !ok {
+			http.Redirect(w, r, "/login", http.StatusSeeOther)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (a *app) render(w http.ResponseWriter, name string, data pageData, status int) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	if err := a.templates.ExecuteTemplate(w, name, data); err != nil {
+		log.Printf("render %s: %v", name, err)
+	}
+}
+
+func (a *app) isConfigured(ctx context.Context) (bool, error) {
+	secret, _, err := a.kube.getSecret(ctx, a.authSecret)
+	if errors.Is(err, errNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return len(secret["ADMIN_PASSWORD_HASH"]) > 0, nil
+}
+
+func (a *app) restartPodSoon() {
+	go func() {
+		time.Sleep(1500 * time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := a.kube.deletePod(ctx, a.podName); err != nil {
+			log.Printf("restart pod: %v", err)
+		}
+	}()
+}
+
+func (a *app) ensureTLSCertificate(ctx context.Context) (tls.Certificate, error) {
+	secret, _, err := a.kube.getSecret(ctx, a.tlsSecret)
+	if err == nil {
+		certificate, parseErr := tls.X509KeyPair(secret["tls.crt"], secret["tls.key"])
+		if parseErr == nil {
+			return certificate, nil
+		}
+		return tls.Certificate{}, fmt.Errorf("parse existing %s Secret: %w", a.tlsSecret, parseErr)
+	}
+	if !errors.Is(err, errNotFound) {
+		return tls.Certificate{}, err
+	}
+
+	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
+	serial, err := rand.Int(rand.Reader, serialLimit)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	now := time.Now()
+	template := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: "SMTP Relay Local Admin"},
+		NotBefore:    now.Add(-5 * time.Minute),
+		NotAfter:     now.AddDate(10, 0, 0),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames: []string{
+			"smtp-admin.local",
+			"smtp-relay-admin",
+			"smtp-relay-admin.smtp",
+			"smtp-relay-admin.smtp.svc",
+			"localhost",
+		},
+		IPAddresses: []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
+	}
+	if hostIP := net.ParseIP(os.Getenv("HOST_IP")); hostIP != nil {
+		template.IPAddresses = append(template.IPAddresses, hostIP)
+	}
+	certificateDER, err := x509.CreateCertificate(rand.Reader, template, template, &privateKey.PublicKey, privateKey)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	privateKeyDER, err := x509.MarshalPKCS8PrivateKey(privateKey)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	certificatePEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificateDER})
+	privateKeyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privateKeyDER})
+	if err := a.kube.upsertSecret(ctx, a.tlsSecret, map[string][]byte{"tls.crt": certificatePEM, "tls.key": privateKeyPEM}); err != nil {
+		return tls.Certificate{}, err
+	}
+	return tls.X509KeyPair(certificatePEM, privateKeyPEM)
+}
+
+func defaultConfig() smtpConfig {
+	return smtpConfig{
+		Timezone:              "America/New_York",
+		Hostname:              "smtp.roach3s.com",
+		RelayHost:             "[email-smtp.us-east-1.amazonaws.com]:587",
+		AllowedSenderDomains:  "roach3s.com colinroach.com",
+		MyNetworks:            "127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16",
+		RecipientRestrictions: "permit_mynetworks,reject_unauth_destination",
+		TLSSecurityLevel:      "encrypt",
+		LogFormat:             "json",
+	}
+}
+
+func configFromForm(r *http.Request) smtpConfig {
+	return smtpConfig{
+		Timezone:              strings.TrimSpace(r.FormValue("timezone")),
+		Hostname:              strings.TrimSpace(r.FormValue("hostname")),
+		RelayHost:             strings.TrimSpace(r.FormValue("relay_host")),
+		RelayUsername:         strings.TrimSpace(r.FormValue("relay_username")),
+		RelayPassword:         r.FormValue("relay_password"),
+		AllowedSenderDomains:  normalizeList(r.FormValue("allowed_sender_domains")),
+		MyNetworks:            normalizeList(r.FormValue("my_networks")),
+		RecipientRestrictions: strings.TrimSpace(r.FormValue("recipient_restrictions")),
+		TLSSecurityLevel:      strings.TrimSpace(r.FormValue("tls_security_level")),
+		LogFormat:             strings.TrimSpace(r.FormValue("log_format")),
+	}
+}
+
+func configFromSecret(data map[string][]byte) smtpConfig {
+	return smtpConfig{
+		Timezone:              string(data["TZ"]),
+		Hostname:              string(data["POSTFIX_myhostname"]),
+		RelayHost:             string(data["RELAYHOST"]),
+		RelayUsername:         string(data["RELAYHOST_USERNAME"]),
+		AllowedSenderDomains:  string(data["ALLOWED_SENDER_DOMAINS"]),
+		MyNetworks:            string(data["POSTFIX_mynetworks"]),
+		RecipientRestrictions: string(data["POSTFIX_smtpd_recipient_restrictions"]),
+		TLSSecurityLevel:      string(data["POSTFIX_smtp_tls_security_level"]),
+		LogFormat:             string(data["LOG_FORMAT"]),
+	}
+}
+
+func (c smtpConfig) secretData(existing map[string][]byte) map[string][]byte {
+	password := []byte(c.RelayPassword)
+	if len(password) == 0 && existing != nil {
+		password = existing["RELAYHOST_PASSWORD"]
+	}
+	return map[string][]byte{
+		"TZ":                                   []byte(c.Timezone),
+		"LOG_FORMAT":                           []byte(c.LogFormat),
+		"RELAYHOST":                            []byte(c.RelayHost),
+		"RELAYHOST_USERNAME":                   []byte(c.RelayUsername),
+		"RELAYHOST_PASSWORD":                   password,
+		"ALLOWED_SENDER_DOMAINS":               []byte(c.AllowedSenderDomains),
+		"POSTFIX_myhostname":                   []byte(c.Hostname),
+		"POSTFIX_mynetworks":                   []byte(c.MyNetworks),
+		"POSTFIX_smtpd_recipient_restrictions": []byte(c.RecipientRestrictions),
+		"POSTFIX_smtp_tls_security_level":      []byte(c.TLSSecurityLevel),
+	}
+}
+
+func validateConfig(c smtpConfig, passwordRequired bool) error {
+	if !timezonePattern.MatchString(c.Timezone) {
+		return errors.New("enter a valid timezone such as America/New_York")
+	}
+	if len(c.Hostname) > 253 || !hostnamePattern.MatchString(c.Hostname) {
+		return errors.New("enter a valid Postfix hostname")
+	}
+	if c.RelayHost == "" || len(c.RelayHost) > 255 || strings.ContainsAny(c.RelayHost, "\r\n\t ") {
+		return errors.New("enter a relay host without whitespace, such as [email-smtp.us-east-1.amazonaws.com]:587")
+	}
+	if c.RelayUsername == "" || strings.ContainsAny(c.RelayUsername, "\r\n") {
+		return errors.New("enter the SES SMTP username")
+	}
+	if passwordRequired && c.RelayPassword == "" {
+		return errors.New("enter the SES SMTP password")
+	}
+	if strings.ContainsAny(c.RelayPassword, "\r\n") {
+		return errors.New("the SES SMTP password cannot contain a newline")
+	}
+	domains := strings.Fields(c.AllowedSenderDomains)
+	if len(domains) == 0 {
+		return errors.New("enter at least one allowed sender domain")
+	}
+	for _, domain := range domains {
+		if !domainPattern.MatchString(domain) {
+			return fmt.Errorf("invalid sender domain: %s", domain)
+		}
+	}
+	networks := strings.Fields(c.MyNetworks)
+	if len(networks) == 0 {
+		return errors.New("enter at least one trusted network")
+	}
+	for _, value := range networks {
+		ip, _, err := net.ParseCIDR(value)
+		if err != nil {
+			return fmt.Errorf("invalid trusted network: %s", value)
+		}
+		if !ip.IsPrivate() && !ip.IsLoopback() {
+			return fmt.Errorf("trusted network must be private or loopback: %s", value)
+		}
+	}
+	if !restrictPattern.MatchString(c.RecipientRestrictions) {
+		return errors.New("recipient restrictions contain unsupported characters")
+	}
+	if c.TLSSecurityLevel != "encrypt" && c.TLSSecurityLevel != "may" {
+		return errors.New("TLS security level must be encrypt or may")
+	}
+	if c.LogFormat != "json" && c.LogFormat != "plain" {
+		return errors.New("log format must be json or plain")
+	}
+	return nil
+}
+
+func validatePassword(password string) error {
+	if len(password) < 12 {
+		return errors.New("the administrator password must be at least 12 characters")
+	}
+	if len(password) > 256 {
+		return errors.New("the administrator password is too long")
+	}
+	return nil
+}
+
+func normalizeList(value string) string {
+	return strings.Join(strings.Fields(strings.ReplaceAll(value, ",", " ")), " ")
+}
+
+func loadQueue(parent context.Context) ([]queueMessage, error) {
+	output, err := runPostfixCommand(parent, "postqueue", "-j")
+	if err != nil {
+		return nil, fmt.Errorf("Postfix queue is not available: %s", commandError(err, output))
+	}
+	var messages []queueMessage
+	decoder := json.NewDecoder(strings.NewReader(string(output)))
+	for {
+		var message queueMessage
+		if err := decoder.Decode(&message); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			return nil, fmt.Errorf("decode Postfix queue: %w", err)
+		}
+		messages = append(messages, message)
+	}
+	sort.Slice(messages, func(i, j int) bool { return messages[i].ArrivalTime > messages[j].ArrivalTime })
+	return messages, nil
+}
+
+func runPostfixCommand(parent context.Context, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(parent, commandTimeout)
+	defer cancel()
+	command := exec.CommandContext(ctx, name, args...)
+	command.Env = append(os.Environ(), "LC_ALL=C")
+	output, err := command.CombinedOutput()
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return output, errors.New("command timed out")
+	}
+	return output, err
+}
+
+func commandError(err error, output []byte) string {
+	message := strings.TrimSpace(string(output))
+	if message == "" {
+		message = err.Error()
+	}
+	if len(message) > 500 {
+		message = message[:500]
+	}
+	return message
+}
+
+func hasDelay(recipients []queueRecipient) bool {
+	for _, recipient := range recipients {
+		if recipient.DelayReason != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func formatBytes(value int64) string {
+	const unit = 1024
+	if value < unit {
+		return fmt.Sprintf("%d B", value)
+	}
+	divisor, exponent := int64(unit), 0
+	for n := value / unit; n >= unit; n /= unit {
+		divisor *= unit
+		exponent++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(value)/float64(divisor), "KMGTPE"[exponent])
+}
+
+func parseLimitedForm(w http.ResponseWriter, r *http.Request) error {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form", http.StatusBadRequest)
+		return err
+	}
+	return nil
+}
+
+func validCSRF(r *http.Request, session session) bool {
+	provided := r.FormValue("csrf")
+	return len(provided) == len(session.CSRF) && subtle.ConstantTimeCompare([]byte(provided), []byte(session.CSRF)) == 1
+}
+
+func validSetupCSRF(r *http.Request) bool {
+	cookie, err := r.Cookie("smtp_setup_csrf")
+	if err != nil {
+		return false
+	}
+	provided := r.FormValue("csrf")
+	return len(provided) == len(cookie.Value) && len(provided) >= 32 && subtle.ConstantTimeCompare([]byte(provided), []byte(cookie.Value)) == 1
+}
+
+func redirectNotice(w http.ResponseWriter, r *http.Request, path, notice string) {
+	http.Redirect(w, r, path+"?notice="+url.QueryEscape(notice), http.StatusSeeOther)
+}
+
+func remoteHost(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+func envOr(name, fallback string) string {
+	if value := os.Getenv(name); value != "" {
+		return value
+	}
+	return fallback
+}
+
+// Password hashes use PBKDF2-HMAC-SHA256 with a per-password random salt. The
+// implementation is local to keep the runtime dependency-free.
+func hashPassword(password string) (string, error) {
+	salt := make([]byte, 16)
+	if _, err := rand.Read(salt); err != nil {
+		return "", err
+	}
+	derived := pbkdf2SHA256([]byte(password), salt, passwordIterations, 32)
+	return fmt.Sprintf("pbkdf2-sha256$%d$%s$%s", passwordIterations, base64.RawStdEncoding.EncodeToString(salt), base64.RawStdEncoding.EncodeToString(derived)), nil
+}
+
+func verifyPassword(encoded, password string) bool {
+	parts := strings.Split(encoded, "$")
+	if len(parts) != 4 || parts[0] != "pbkdf2-sha256" {
+		return false
+	}
+	iterations, err := strconv.Atoi(parts[1])
+	if err != nil || iterations < 100_000 || iterations > 2_000_000 {
+		return false
+	}
+	salt, err := base64.RawStdEncoding.DecodeString(parts[2])
+	if err != nil || len(salt) < 16 {
+		return false
+	}
+	want, err := base64.RawStdEncoding.DecodeString(parts[3])
+	if err != nil || len(want) != 32 {
+		return false
+	}
+	got := pbkdf2SHA256([]byte(password), salt, iterations, len(want))
+	return subtle.ConstantTimeCompare(got, want) == 1
+}
+
+func pbkdf2SHA256(password, salt []byte, iterations, keyLength int) []byte {
+	result := make([]byte, 0, keyLength)
+	var blockIndex uint32 = 1
+	for len(result) < keyLength {
+		mac := hmac.New(sha256.New, password)
+		_, _ = mac.Write(salt)
+		var counter [4]byte
+		binary.BigEndian.PutUint32(counter[:], blockIndex)
+		_, _ = mac.Write(counter[:])
+		u := mac.Sum(nil)
+		block := append([]byte(nil), u...)
+		for i := 1; i < iterations; i++ {
+			mac = hmac.New(sha256.New, password)
+			_, _ = mac.Write(u)
+			u = mac.Sum(nil)
+			for j := range block {
+				block[j] ^= u[j]
+			}
+		}
+		result = append(result, block...)
+		blockIndex++
+	}
+	return result[:keyLength]
+}
+
+type session struct {
+	CSRF    string
+	Expires time.Time
+}
+
+type sessionStore struct {
+	mu       sync.Mutex
+	sessions map[string]session
+}
+
+func newSessionStore() *sessionStore {
+	return &sessionStore{sessions: make(map[string]session)}
+}
+
+func (s *sessionStore) create() (string, error) {
+	token, err := randomToken(32)
+	if err != nil {
+		return "", err
+	}
+	csrf, err := randomToken(24)
+	if err != nil {
+		return "", err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	for key, value := range s.sessions {
+		if value.Expires.Before(now) {
+			delete(s.sessions, key)
+		}
+	}
+	s.sessions[token] = session{CSRF: csrf, Expires: now.Add(sessionLifetime)}
+	return token, nil
+}
+
+func (s *sessionStore) fromRequest(r *http.Request) (session, bool) {
+	cookie, err := r.Cookie("smtp_admin_session")
+	if err != nil {
+		return session{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	value, ok := s.sessions[cookie.Value]
+	if !ok || value.Expires.Before(time.Now()) {
+		delete(s.sessions, cookie.Value)
+		return session{}, false
+	}
+	return value, true
+}
+
+func (s *sessionStore) destroy(r *http.Request) {
+	cookie, err := r.Cookie("smtp_admin_session")
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	delete(s.sessions, cookie.Value)
+	s.mu.Unlock()
+}
+
+func randomToken(length int) (string, error) {
+	value := make([]byte, length)
+	if _, err := rand.Read(value); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(value), nil
+}
+
+type loginAttempt struct {
+	Failures int
+	Blocked  time.Time
+}
+
+type attemptStore struct {
+	mu       sync.Mutex
+	attempts map[string]loginAttempt
+}
+
+func newAttemptStore() *attemptStore {
+	return &attemptStore{attempts: make(map[string]loginAttempt)}
+}
+
+func (s *attemptStore) retryAfter(remote string) time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	attempt := s.attempts[remote]
+	if attempt.Blocked.After(time.Now()) {
+		return time.Until(attempt.Blocked)
+	}
+	return 0
+}
+
+func (s *attemptStore) failed(remote string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	attempt := s.attempts[remote]
+	attempt.Failures++
+	if attempt.Failures >= 5 {
+		attempt.Blocked = time.Now().Add(30 * time.Second)
+		attempt.Failures = 0
+	}
+	s.attempts[remote] = attempt
+}
+
+func (s *attemptStore) succeeded(remote string) {
+	s.mu.Lock()
+	delete(s.attempts, remote)
+	s.mu.Unlock()
+}
+
+var errNotFound = errors.New("not found")
+
+type kubeClient struct {
+	baseURL   string
+	namespace string
+	token     string
+	client    *http.Client
+}
+
+type secretResource struct {
+	APIVersion string            `json:"apiVersion"`
+	Kind       string            `json:"kind"`
+	Metadata   resourceMetadata  `json:"metadata"`
+	Data       map[string][]byte `json:"data"`
+}
+
+type resourceMetadata struct {
+	Name            string `json:"name"`
+	Namespace       string `json:"namespace,omitempty"`
+	ResourceVersion string `json:"resourceVersion,omitempty"`
+}
+
+func newInClusterKubeClient() (*kubeClient, error) {
+	host := os.Getenv("KUBERNETES_SERVICE_HOST")
+	port := envOr("KUBERNETES_SERVICE_PORT_HTTPS", "443")
+	namespace := envOr("POD_NAMESPACE", "smtp")
+	if host == "" {
+		return nil, errors.New("KUBERNETES_SERVICE_HOST is not set")
+	}
+	tokenBytes, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/token")
+	if err != nil {
+		return nil, err
+	}
+	caBytes, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
+	if err != nil {
+		return nil, err
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(caBytes) {
+		return nil, errors.New("could not parse Kubernetes CA certificate")
+	}
+	transport := &http.Transport{
+		TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
+	}
+	return &kubeClient{
+		baseURL:   "https://" + net.JoinHostPort(host, port),
+		namespace: namespace,
+		token:     strings.TrimSpace(string(tokenBytes)),
+		client:    &http.Client{Transport: transport, Timeout: 10 * time.Second},
+	}, nil
+}
+
+func (k *kubeClient) getSecret(ctx context.Context, name string) (map[string][]byte, string, error) {
+	var resource secretResource
+	status, err := k.request(ctx, http.MethodGet, k.secretURL(name), nil, &resource)
+	if status == http.StatusNotFound {
+		return nil, "", errNotFound
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	return resource.Data, resource.Metadata.ResourceVersion, nil
+}
+
+func (k *kubeClient) upsertSecret(ctx context.Context, name string, data map[string][]byte) error {
+	_, resourceVersion, err := k.getSecret(ctx, name)
+	resource := secretResource{
+		APIVersion: "v1",
+		Kind:       "Secret",
+		Metadata:   resourceMetadata{Name: name, Namespace: k.namespace, ResourceVersion: resourceVersion},
+		Data:       data,
+	}
+	if errors.Is(err, errNotFound) {
+		_, err = k.request(ctx, http.MethodPost, k.secretCollectionURL(), resource, nil)
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	_, err = k.request(ctx, http.MethodPut, k.secretURL(name), resource, nil)
+	return err
+}
+
+func (k *kubeClient) deletePod(ctx context.Context, name string) error {
+	endpoint := fmt.Sprintf("%s/api/v1/namespaces/%s/pods/%s", k.baseURL, url.PathEscape(k.namespace), url.PathEscape(name))
+	_, err := k.request(ctx, http.MethodDelete, endpoint, nil, nil)
+	return err
+}
+
+func (k *kubeClient) secretURL(name string) string {
+	return k.secretCollectionURL() + "/" + url.PathEscape(name)
+}
+
+func (k *kubeClient) secretCollectionURL() string {
+	return fmt.Sprintf("%s/api/v1/namespaces/%s/secrets", k.baseURL, url.PathEscape(k.namespace))
+}
+
+func (k *kubeClient) request(ctx context.Context, method, endpoint string, body any, destination any) (int, error) {
+	var reader io.Reader
+	if body != nil {
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			return 0, err
+		}
+		reader = strings.NewReader(string(encoded))
+	}
+	request, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
+	if err != nil {
+		return 0, err
+	}
+	request.Header.Set("Authorization", "Bearer "+k.token)
+	request.Header.Set("Accept", "application/json")
+	if body != nil {
+		request.Header.Set("Content-Type", "application/json")
+	}
+	response, err := k.client.Do(request)
+	if err != nil {
+		return 0, err
+	}
+	defer response.Body.Close()
+	responseBody, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	if err != nil {
+		return response.StatusCode, err
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return response.StatusCode, fmt.Errorf("Kubernetes API returned %s: %s", response.Status, strings.TrimSpace(string(responseBody)))
+	}
+	if destination != nil && len(responseBody) > 0 {
+		if err := json.Unmarshal(responseBody, destination); err != nil {
+			return response.StatusCode, err
+		}
+	}
+	return response.StatusCode, nil
+}

@@ -1,0 +1,30 @@
+{{define "config"}}
+{{template "head" .}}
+<section class="narrow">
+  <p class="eyebrow">Runtime settings</p>
+  <h1>Configuration</h1>
+  <p class="lede">Saving SMTP settings recreates the relay pod so Postfix can load the updated Secret. The interruption is normally brief.</p>
+  {{template "alerts" .}}
+  <form method="post" action="/config" class="stack">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    {{template "smtp_fields" .}}
+    <fieldset>
+      <legend>Change administrator password</legend>
+      <p class="muted">Leave both fields blank to keep the current password.</p>
+      <div class="grid two">
+        <label>New password
+          <input type="password" name="new_admin_password" minlength="12" maxlength="256" autocomplete="new-password">
+        </label>
+        <label>Confirm new password
+          <input type="password" name="new_admin_password_confirm" minlength="12" maxlength="256" autocomplete="new-password">
+        </label>
+      </div>
+    </fieldset>
+    <div class="actions">
+      <button class="primary" type="submit">Save configuration</button>
+    </div>
+  </form>
+</section>
+{{template "foot" .}}
+{{end}}
+

@@ -1,0 +1,11 @@
+{{define "error"}}
+{{template "head" .}}
+<section class="login-card">
+  <p class="eyebrow">SMTP Relay</p>
+  <h1>{{.Title}}</h1>
+  {{template "alerts" .}}
+  <p><a href="/">Try again</a></p>
+</section>
+{{template "foot" .}}
+{{end}}
+

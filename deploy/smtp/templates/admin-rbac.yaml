@@ -1,0 +1,43 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: smtp-relay-admin
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "smtp-relay.labels" . | nindent 4 }}
+rules:
+  # The app hard-codes the three Secret names. Kubernetes cannot apply a
+  # resourceNames restriction to create requests, so create is namespace-wide;
+  # reads and updates are restricted to only these two Secrets.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames:
+      - {{ .Values.global.smtpAdmin.configSecret | quote }}
+      - {{ .Values.global.smtpAdmin.authSecret | quote }}
+      - {{ .Values.global.smtpAdmin.tlsSecret | quote }}
+    verbs: ["get", "update"]
+  # Deleting the StatefulSet's only pod is the smallest reliable way to reload
+  # environment variables after the wizard changes its Secret.
+  - apiGroups: [""]
+    resources: ["pods"]
+    resourceNames: ["smtp-relay-0"]
+    verbs: ["delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: smtp-relay-admin
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "smtp-relay.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: smtp-relay
+    namespace: {{ .Release.Namespace | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: smtp-relay-admin

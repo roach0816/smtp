@@ -1,0 +1,188 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"html/template"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestPasswordHashRoundTrip(t *testing.T) {
+	encoded, err := hashPassword("correct horse battery staple")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !verifyPassword(encoded, "correct horse battery staple") {
+		t.Fatal("valid password was rejected")
+	}
+	if verifyPassword(encoded, "wrong password") {
+		t.Fatal("invalid password was accepted")
+	}
+}
+
+func TestValidateConfig(t *testing.T) {
+	config := defaultConfig()
+	config.RelayUsername = "ses-user"
+	config.RelayPassword = "ses-password"
+	if err := validateConfig(config, true); err != nil {
+		t.Fatalf("default config should be valid: %v", err)
+	}
+
+	config.MyNetworks = "0.0.0.0/0"
+	if err := validateConfig(config, true); err == nil {
+		t.Fatal("public trusted network should be rejected")
+	}
+}
+
+func TestSecretDataPreservesPassword(t *testing.T) {
+	config := defaultConfig()
+	config.RelayUsername = "new-user"
+	data := config.secretData(map[string][]byte{"RELAYHOST_PASSWORD": []byte("existing-password")})
+	if got := string(data["RELAYHOST_PASSWORD"]); got != "existing-password" {
+		t.Fatalf("password = %q, want preserved value", got)
+	}
+	if got := string(data["POSTFIX_myhostname"]); got != "smtp.roach3s.com" {
+		t.Fatalf("hostname = %q", got)
+	}
+}
+
+func TestTemplatesRender(t *testing.T) {
+	funcs := template.FuncMap{
+		"formatTime":    func(int64) string { return "now" },
+		"formatBytes":   formatBytes,
+		"recipientList": func([]queueRecipient) string { return "recipient@example.com" },
+		"delayReason":   func([]queueRecipient) string { return "" },
+	}
+	templates, err := template.New("pages").Funcs(funcs).ParseFS(webFiles, "web/templates/*.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"setup", "login", "config", "queue", "restarting", "error"} {
+		var output bytes.Buffer
+		if err := templates.ExecuteTemplate(&output, name, pageData{Title: name, Config: defaultConfig()}); err != nil {
+			t.Fatalf("render %s: %v", name, err)
+		}
+		if output.Len() == 0 {
+			t.Fatalf("render %s produced no output", name)
+		}
+	}
+}
+
+func TestTLSCertificateIsPersistedInSecret(t *testing.T) {
+	secrets := make(map[string]secretResource)
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		respond := func(status int, value any) (*http.Response, error) {
+			var body bytes.Buffer
+			if value != nil {
+				_ = json.NewEncoder(&body).Encode(value)
+			}
+			return &http.Response{StatusCode: status, Status: http.StatusText(status), Header: make(http.Header), Body: io.NopCloser(&body)}, nil
+		}
+		if r.Header.Get("Authorization") != "Bearer test-token" {
+			return respond(http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		}
+		name := "smtp-admin-tls"
+		switch r.Method {
+		case http.MethodGet:
+			resource, ok := secrets[name]
+			if !ok {
+				return respond(http.StatusNotFound, map[string]string{"kind": "Status", "reason": "NotFound"})
+			}
+			return respond(http.StatusOK, resource)
+		case http.MethodPost, http.MethodPut:
+			var resource secretResource
+			if err := json.NewDecoder(r.Body).Decode(&resource); err != nil {
+				return respond(http.StatusBadRequest, map[string]string{"error": err.Error()})
+			}
+			resource.Metadata.ResourceVersion = "1"
+			secrets[name] = resource
+			return respond(http.StatusCreated, resource)
+		default:
+			return respond(http.StatusMethodNotAllowed, map[string]string{"error": "unsupported"})
+		}
+	})}
+
+	kube := &kubeClient{baseURL: "https://kubernetes.test", namespace: "smtp", token: "test-token", client: client}
+	a := &app{kube: kube, tlsSecret: "smtp-admin-tls"}
+	first, err := a.ensureTLSCertificate(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := a.ensureTLSCertificate(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Certificate) != 1 || len(second.Certificate) != 1 {
+		t.Fatal("expected one generated certificate")
+	}
+	if !bytes.Equal(first.Certificate[0], second.Certificate[0]) {
+		t.Fatal("certificate was regenerated instead of read from the Secret")
+	}
+	if len(secrets["smtp-admin-tls"].Data["tls.key"]) == 0 {
+		t.Fatal("TLS private key was not stored")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (function roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	return function(request)
+}
+
+func TestWriteUIPreview(t *testing.T) {
+	directory := os.Getenv("SMTP_ADMIN_PREVIEW_DIR")
+	if directory == "" {
+		t.Skip("SMTP_ADMIN_PREVIEW_DIR is not set")
+	}
+	funcs := template.FuncMap{
+		"formatTime":    func(int64) string { return "2026-07-21 09:45 EDT" },
+		"formatBytes":   formatBytes,
+		"recipientList": func(recipients []queueRecipient) string { return recipients[0].Address },
+		"delayReason":   func(recipients []queueRecipient) string { return recipients[0].DelayReason },
+	}
+	templates, err := template.New("pages").Funcs(funcs).ParseFS(webFiles, "web/templates/*.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(directory, "static"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	previews := map[string]struct {
+		name string
+		data pageData
+	}{
+		"index.html":  {name: "setup", data: pageData{Title: "First-run setup", CSRF: "preview", Config: defaultConfig()}},
+		"config.html": {name: "config", data: pageData{Title: "Configuration", CSRF: "preview", Config: defaultConfig(), Configured: true, Authenticated: true}},
+		"queue.html": {name: "queue", data: pageData{
+			Title: "Mail queue", CSRF: "preview", Authenticated: true, QueueCount: 2, QueueBytes: 14336, Deferred: 1,
+			Queue: []queueMessage{
+				{QueueName: "active", QueueID: "A31F42C900", ArrivalTime: time.Now().Unix(), MessageSize: 4096, Sender: "alerts@roach3s.com", Recipients: []queueRecipient{{Address: "admin@example.com"}}},
+				{QueueName: "deferred", QueueID: "B84719D122", ArrivalTime: time.Now().Add(-20 * time.Minute).Unix(), MessageSize: 10240, Sender: "system@colinroach.com", Recipients: []queueRecipient{{Address: "recipient@example.net", DelayReason: "Connection timed out while contacting the upstream relay."}}},
+			},
+		}},
+	}
+	for filename, preview := range previews {
+		var output bytes.Buffer
+		if err := templates.ExecuteTemplate(&output, preview.name, preview.data); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(directory, filename), output.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, filename := range []string{"style.css", "app.js"} {
+		content, err := webFiles.ReadFile("web/static/" + filename)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(directory, "static", filename), content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

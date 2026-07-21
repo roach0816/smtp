@@ -1,0 +1,202 @@
+global:
+  smtpAdmin:
+    image:
+      repository: ghcr.io/roach0816/smtp-admin
+      tag: "0.2.0"
+      pullPolicy: IfNotPresent
+    listenAddress: ":8443"
+    configSecret: smtp-runtime-config
+    authSecret: smtp-admin-auth
+    tlsSecret: smtp-admin-tls
+    resources:
+      requests:
+        cpu: 10m
+        memory: 24Mi
+      limits:
+        cpu: 200m
+        memory: 96Mi
+
+adminService:
+  type: LoadBalancer
+  port: 8443
+  externalTrafficPolicy: Cluster
+  # These ranges are enforced at the LoadBalancer. Narrow them to the actual
+  # LAN subnet when possible, and never port-forward this service publicly.
+  loadBalancerSourceRanges:
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+  labels: {}
+  annotations: {}
+
+mail:
+  fullnameOverride: smtp-relay
+  replicaCount: 1
+
+  image:
+    repository: boky/postfix
+    tag: "5.1.0"
+    pullPolicy: IfNotPresent
+
+  # Runtime values are referenced individually and marked optional so the
+  # admin sidecar can start before the wizard creates its Secret. Postfix exits
+  # safely because no allowed sender domains exist yet; after setup, the app
+  # recreates the pod and these values are populated.
+  existingSecret: ""
+  extraEnv:
+    - name: TZ
+      valueFrom:
+        secretKeyRef: &runtime-secret-key
+          name: smtp-runtime-config
+          key: TZ
+          optional: true
+    - name: LOG_FORMAT
+      valueFrom:
+        secretKeyRef:
+          <<: *runtime-secret-key
+          key: LOG_FORMAT
+    - name: RELAYHOST
+      valueFrom:
+        secretKeyRef:
+          <<: *runtime-secret-key
+          key: RELAYHOST
+    - name: RELAYHOST_USERNAME
+      valueFrom:
+        secretKeyRef:
+          <<: *runtime-secret-key
+          key: RELAYHOST_USERNAME
+    - name: RELAYHOST_PASSWORD
+      valueFrom:
+        secretKeyRef:
+          <<: *runtime-secret-key
+          key: RELAYHOST_PASSWORD
+    - name: ALLOWED_SENDER_DOMAINS
+      valueFrom:
+        secretKeyRef:
+          <<: *runtime-secret-key
+          key: ALLOWED_SENDER_DOMAINS
+    - name: POSTFIX_myhostname
+      valueFrom:
+        secretKeyRef:
+          <<: *runtime-secret-key
+          key: POSTFIX_myhostname
+    - name: POSTFIX_mynetworks
+      valueFrom:
+        secretKeyRef:
+          <<: *runtime-secret-key
+          key: POSTFIX_mynetworks
+    - name: POSTFIX_smtpd_recipient_restrictions
+      valueFrom:
+        secretKeyRef:
+          <<: *runtime-secret-key
+          key: POSTFIX_smtpd_recipient_restrictions
+    - name: POSTFIX_smtp_tls_security_level
+      valueFrom:
+        secretKeyRef:
+          <<: *runtime-secret-key
+          key: POSTFIX_smtp_tls_security_level
+
+  serviceAccount:
+    create: true
+    name: smtp-relay
+
+  service:
+    type: LoadBalancer
+    port: 25
+    spec:
+      loadBalancerSourceRanges:
+        - 10.0.0.0/8
+        - 172.16.0.0/12
+        - 192.168.0.0/16
+
+  externalTrafficPolicy: Cluster
+
+  # SMTP runtime settings and credentials intentionally do not live in Git.
+  # The first-run wizard writes all of them to smtp-runtime-config.
+  config:
+    general: {}
+    postfix: {}
+
+  persistence:
+    enabled: true
+    accessModes:
+      - ReadWriteOnce
+    size: 1Gi
+    # Empty selects the K3s default (normally local-path). Use a replicated
+    # StorageClass such as longhorn if node failover is required.
+    storageClass: ""
+
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+  extraVolumes:
+    - name: smtp-admin-tmp
+      emptyDir: {}
+
+  # The upstream chart templates this string in the child-chart context.
+  extraContainers: |
+    - name: smtp-admin
+      image: "{{ .Values.global.smtpAdmin.image.repository }}:{{ .Values.global.smtpAdmin.image.tag }}"
+      imagePullPolicy: {{ .Values.global.smtpAdmin.image.pullPolicy }}
+      command:
+        - /usr/local/bin/smtp-admin
+      env:
+        - name: LISTEN_ADDRESS
+          value: {{ .Values.global.smtpAdmin.listenAddress | quote }}
+        - name: CONFIG_SECRET
+          value: {{ .Values.global.smtpAdmin.configSecret | quote }}
+        - name: AUTH_SECRET
+          value: {{ .Values.global.smtpAdmin.authSecret | quote }}
+        - name: TLS_SECRET
+          value: {{ .Values.global.smtpAdmin.tlsSecret | quote }}
+        - name: HOST_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.hostIP
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+      ports:
+        - name: smtp-admin
+          containerPort: 8443
+          protocol: TCP
+      readinessProbe:
+        httpGet:
+          path: /healthz
+          port: smtp-admin
+          scheme: HTTPS
+        initialDelaySeconds: 2
+        periodSeconds: 10
+      livenessProbe:
+        httpGet:
+          path: /healthz
+          port: smtp-admin
+          scheme: HTTPS
+        initialDelaySeconds: 5
+        periodSeconds: 20
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+      volumeMounts:
+        - name: smtp-relay
+          mountPath: /var/spool/postfix
+          subPath: spool
+        - name: smtp-admin-tmp
+          mountPath: /tmp
+      resources:
+        {{- toYaml .Values.global.smtpAdmin.resources | nindent 8 }}
+
+  terminationGracePeriodSeconds: 120
