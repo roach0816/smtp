@@ -2,7 +2,7 @@
 
 This repository deploys a Postfix-to-Amazon-SES relay through Rancher
 Continuous Delivery (Fleet), together with a small local administration UI.
-The current application release is **0.7.1**.
+The current application release is **0.8.0**.
 The UI provides:
 
 1. A first-run configuration wizard and ongoing configuration editor.
@@ -34,7 +34,7 @@ external identity provider, analytics, or telemetry.
 - Admin Service: `LoadBalancer`, HTTP/TCP 80 redirecting to HTTPS/TCP 443
 - Queue: 1 Gi persistent volume
 - Postfix image: `boky/postfix:5.1.0`, including native ARM64 support
-- Admin image: `ghcr.io/roach0816/smtp-admin:0.7.1`
+- Admin image: `ghcr.io/roach0816/smtp-admin:0.8.0`
 
 The pinned upstream Postfix chart is vendored at
 `deploy/smtp/charts/mail-5.1.0.tgz`. Rancher Fleet requires local Helm-chart
@@ -44,6 +44,13 @@ Both LoadBalancer Services accept only RFC1918 source ranges. Narrow those
 ranges to the actual LAN subnet in
 [`deploy/smtp/values.yaml`](deploy/smtp/values.yaml) when practical. Never
 port-forward either service from the public Internet.
+
+The SMTP Service uses `externalTrafficPolicy: Local` so Postfix sees each
+client's real LAN address when evaluating **Trusted client networks**. With
+the `Cluster` policy, K3s may replace that address with a node or pod-network
+address, which can cause an authorized client to receive `Client host
+rejected: Access denied`. The admin Service does not make authorization
+decisions from the client address and retains the `Cluster` policy.
 
 ## Secrets created by the interface
 
@@ -76,7 +83,7 @@ Pushing the `admin/` directory to `main` starts
 ARM64/AMD64 image to:
 
 ```text
-ghcr.io/roach0816/smtp-admin:0.7.1
+ghcr.io/roach0816/smtp-admin:0.8.0
 ```
 
 Before deploying, confirm the workflow completed and make the GHCR package
@@ -151,6 +158,11 @@ The Certificate and Queue pages show readiness, issuer, DNS names, expiration,
 and scheduled renewal time. **Renew now** uses the same status-subresource
 operation as `cmctl renew`. **Remove certificate** deletes both the UI-managed
 Certificate and its issued Secret, then restarts with the self-signed fallback.
+During issuance, the Certificate page refreshes every five seconds and follows
+the CertificateRequest, ACME Order, and DNS-01 Challenge through completion.
+Provider errors and DNS propagation messages are shown inline; the initial
+`IncorrectIssuer` transition is described as replacement of the bootstrap
+self-signed certificate.
 
 ## 4. Add the repository to Rancher Continuous Delivery
 
@@ -267,10 +279,11 @@ the root value. Run this before committing a release:
 ```
 
 The image workflow runs the same check and refuses to publish mismatched or
-malformed versions. Release `0.7.1` is a FIX increment from `0.7.0`. It allows
-the read-only ClusterIssuer discovery resources to pass Fleet's post-render
-validation by using `defaultNamespace` without the restrictive `namespace`
-override.
+malformed versions. Release `0.8.0` is a MINOR increment from `0.7.1`. It adds
+a live CertificateRequest, ACME Order, and DNS Challenge progress tracker with
+friendly bootstrap-certificate status and automatic refresh during issuance.
+It also preserves SMTP client source addresses so Postfix trusted-network
+checks use the originating LAN host rather than a K3s network address.
 
 ## Operations
 

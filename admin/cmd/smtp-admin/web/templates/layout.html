@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="/static/style.css">
   <script src="/static/app.js" defer></script>
 </head>
-<body>
+<body{{if .AutoRefresh}} data-auto-refresh="5000"{{end}}>
 <header class="site-header">
   <a class="brand" href="/">SMTP Relay</a>
   {{if .Authenticated}}

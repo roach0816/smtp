@@ -91,32 +91,48 @@ type smtpConfig struct {
 }
 
 type pageData struct {
-	Title             string
-	CSRF              string
-	Error             string
-	Notice            string
-	Config            smtpConfig
-	Configured        bool
-	Queue             []queueMessage
-	QueueError        string
-	QueueCount        int
-	QueueBytes        int64
-	Deferred          int
-	Processed24h      int
-	StatsError        string
-	SMTPHostname      string
-	SMTPAddress       string
-	SMTPPort          int
-	EndpointError     string
-	Certificate       certificateView
-	CertificateError  string
-	CertificateConfig certificateConfig
-	IssuerOptions     []issuerOption
-	IssuerError       string
-	HasReadyIssuer    bool
-	AdminPort         string
-	ShowSecrets       bool
-	Authenticated     bool
+	Title               string
+	CSRF                string
+	Error               string
+	Notice              string
+	Config              smtpConfig
+	Configured          bool
+	Queue               []queueMessage
+	QueueError          string
+	QueueCount          int
+	QueueBytes          int64
+	Deferred            int
+	Processed24h        int
+	StatsError          string
+	SMTPHostname        string
+	SMTPAddress         string
+	SMTPPort            int
+	EndpointError       string
+	Certificate         certificateView
+	CertificateError    string
+	CertificateConfig   certificateConfig
+	IssuerOptions       []issuerOption
+	IssuerError         string
+	HasReadyIssuer      bool
+	CertificateProgress certificateProgressView
+	ProgressError       string
+	AutoRefresh         bool
+	AdminPort           string
+	ShowSecrets         bool
+	Authenticated       bool
+}
+
+type certificateProgressView struct {
+	Visible    bool
+	InProgress bool
+	Steps      []certificateProgressStep
+}
+
+type certificateProgressStep struct {
+	Name   string
+	State  string
+	Class  string
+	Detail string
 }
 
 type certificateConfig struct {
@@ -674,17 +690,21 @@ func (a *app) certificateGet(w http.ResponseWriter, r *http.Request) {
 	}
 	issuers, issuerErr := a.kube.listACMEIssuers(r.Context())
 	hasReadyIssuer := selectIssuerOptions(issuers, config)
+	progress, progressErr := a.kube.getCertificateProgress(r.Context(), certificateName)
 	a.render(w, "certificate", pageData{
-		Title:             "HTTPS certificate",
-		CSRF:              session.CSRF,
-		Notice:            r.URL.Query().Get("notice"),
-		Certificate:       view,
-		CertificateError:  errorString(statusErr),
-		CertificateConfig: config,
-		IssuerOptions:     issuers,
-		IssuerError:       errorString(issuerErr),
-		HasReadyIssuer:    hasReadyIssuer,
-		Authenticated:     true,
+		Title:               "HTTPS certificate",
+		CSRF:                session.CSRF,
+		Notice:              r.URL.Query().Get("notice"),
+		Certificate:         view,
+		CertificateError:    errorString(statusErr),
+		CertificateConfig:   config,
+		IssuerOptions:       issuers,
+		IssuerError:         errorString(issuerErr),
+		HasReadyIssuer:      hasReadyIssuer,
+		CertificateProgress: progress,
+		ProgressError:       errorString(progressErr),
+		AutoRefresh:         progress.InProgress,
+		Authenticated:       true,
 	}, http.StatusOK)
 }
 
@@ -730,17 +750,20 @@ func (a *app) renderCertificateForm(w http.ResponseWriter, r *http.Request, user
 	view, statusErr := a.certificateStatus(r.Context())
 	issuers, issuerErr := a.kube.listACMEIssuers(r.Context())
 	hasReadyIssuer := selectIssuerOptions(issuers, config)
+	progress, progressErr := a.kube.getCertificateProgress(r.Context(), certificateName)
 	a.render(w, "certificate", pageData{
-		Title:             "HTTPS certificate",
-		CSRF:              userSession.CSRF,
-		Error:             message,
-		Certificate:       view,
-		CertificateError:  errorString(statusErr),
-		CertificateConfig: config,
-		IssuerOptions:     issuers,
-		IssuerError:       errorString(issuerErr),
-		HasReadyIssuer:    hasReadyIssuer,
-		Authenticated:     true,
+		Title:               "HTTPS certificate",
+		CSRF:                userSession.CSRF,
+		Error:               message,
+		Certificate:         view,
+		CertificateError:    errorString(statusErr),
+		CertificateConfig:   config,
+		IssuerOptions:       issuers,
+		IssuerError:         errorString(issuerErr),
+		HasReadyIssuer:      hasReadyIssuer,
+		CertificateProgress: progress,
+		ProgressError:       errorString(progressErr),
+		Authenticated:       true,
 	}, status)
 }
 
@@ -967,6 +990,10 @@ func (a *app) certificateStatus(ctx context.Context) (certificateView, error) {
 		if selected != nil {
 			view.Reason = selected.Reason
 			view.Message = selected.Message
+			if selected.Reason == "IncorrectIssuer" {
+				view.Reason = "Replacing bootstrap certificate"
+				view.Message = "The existing self-signed certificate is being replaced by the selected issuer."
+			}
 		}
 		return view, nil
 	}
@@ -1518,10 +1545,18 @@ type secretResource struct {
 }
 
 type resourceMetadata struct {
-	Name            string `json:"name"`
-	Namespace       string `json:"namespace,omitempty"`
-	ResourceVersion string `json:"resourceVersion,omitempty"`
-	Generation      int64  `json:"generation,omitempty"`
+	Name              string            `json:"name"`
+	Namespace         string            `json:"namespace,omitempty"`
+	ResourceVersion   string            `json:"resourceVersion,omitempty"`
+	Generation        int64             `json:"generation,omitempty"`
+	CreationTimestamp string            `json:"creationTimestamp,omitempty"`
+	Labels            map[string]string `json:"labels,omitempty"`
+	OwnerReferences   []ownerReference  `json:"ownerReferences,omitempty"`
+}
+
+type ownerReference struct {
+	Kind string `json:"kind"`
+	Name string `json:"name"`
 }
 
 type certificateResource struct {
@@ -1580,6 +1615,49 @@ type acmeIssuerSpec struct {
 
 type issuerStatus struct {
 	Conditions []certificateCondition `json:"conditions"`
+}
+
+type certificateRequestListResource struct {
+	Items []certificateRequestResource `json:"items"`
+}
+
+type certificateRequestResource struct {
+	Metadata resourceMetadata         `json:"metadata"`
+	Status   certificateRequestStatus `json:"status"`
+}
+
+type certificateRequestStatus struct {
+	Conditions []certificateCondition `json:"conditions"`
+}
+
+type orderListResource struct {
+	Items []orderResource `json:"items"`
+}
+
+type orderResource struct {
+	Metadata resourceMetadata `json:"metadata"`
+	Status   orderStatus      `json:"status"`
+}
+
+type orderStatus struct {
+	State  string `json:"state"`
+	Reason string `json:"reason"`
+}
+
+type challengeListResource struct {
+	Items []challengeResource `json:"items"`
+}
+
+type challengeResource struct {
+	Metadata resourceMetadata `json:"metadata"`
+	Status   challengeStatus  `json:"status"`
+}
+
+type challengeStatus struct {
+	State      string `json:"state"`
+	Reason     string `json:"reason"`
+	Presented  bool   `json:"presented"`
+	Processing bool   `json:"processing"`
 }
 
 type serviceResource struct {
@@ -1776,6 +1854,193 @@ func (k *kubeClient) listACMEIssuers(ctx context.Context) ([]issuerOption, error
 		return options[left].Label < options[right].Label
 	})
 	return options, errors.Join(requestErrors...)
+}
+
+func (k *kubeClient) getCertificateProgress(ctx context.Context, name string) (certificateProgressView, error) {
+	certificate, err := k.getCertificate(ctx, name)
+	if errors.Is(err, errNotFound) {
+		return certificateProgressView{}, nil
+	}
+	if err != nil {
+		return certificateProgressView{}, err
+	}
+
+	var requestList certificateRequestListResource
+	var orderList orderListResource
+	var challengeList challengeListResource
+	var requestErrors []error
+	endpoints := []struct {
+		endpoint    string
+		destination any
+		label       string
+	}{
+		{fmt.Sprintf("%s/apis/cert-manager.io/v1/namespaces/%s/certificaterequests", k.baseURL, url.PathEscape(k.namespace)), &requestList, "CertificateRequests"},
+		{fmt.Sprintf("%s/apis/acme.cert-manager.io/v1/namespaces/%s/orders", k.baseURL, url.PathEscape(k.namespace)), &orderList, "Orders"},
+		{fmt.Sprintf("%s/apis/acme.cert-manager.io/v1/namespaces/%s/challenges", k.baseURL, url.PathEscape(k.namespace)), &challengeList, "Challenges"},
+	}
+	for _, endpoint := range endpoints {
+		if _, err := k.request(ctx, http.MethodGet, endpoint.endpoint, nil, endpoint.destination); err != nil {
+			requestErrors = append(requestErrors, fmt.Errorf("list %s: %w", endpoint.label, err))
+		}
+	}
+
+	request := latestCertificateRequest(requestList.Items, name)
+	var order *orderResource
+	if request != nil {
+		order = latestOrder(orderList.Items, name, request.Metadata.Name)
+	}
+	var challenge *challengeResource
+	if order != nil {
+		challenge = latestChallenge(challengeList.Items, order.Metadata.Name)
+	}
+	return buildCertificateProgress(certificate, request, order, challenge), errors.Join(requestErrors...)
+}
+
+func latestCertificateRequest(items []certificateRequestResource, certificateName string) *certificateRequestResource {
+	var latest *certificateRequestResource
+	for index := range items {
+		candidate := &items[index]
+		if !ownedBy(candidate.Metadata, "Certificate", certificateName) && candidate.Metadata.Labels["cert-manager.io/certificate-name"] != certificateName {
+			continue
+		}
+		if latest == nil || candidate.Metadata.CreationTimestamp > latest.Metadata.CreationTimestamp {
+			latest = candidate
+		}
+	}
+	return latest
+}
+
+func latestOrder(items []orderResource, certificateName, requestName string) *orderResource {
+	var latest *orderResource
+	for index := range items {
+		candidate := &items[index]
+		if !ownedBy(candidate.Metadata, "CertificateRequest", requestName) && candidate.Metadata.Labels["cert-manager.io/certificate-name"] != certificateName {
+			continue
+		}
+		if latest == nil || candidate.Metadata.CreationTimestamp > latest.Metadata.CreationTimestamp {
+			latest = candidate
+		}
+	}
+	return latest
+}
+
+func latestChallenge(items []challengeResource, orderName string) *challengeResource {
+	var latest *challengeResource
+	for index := range items {
+		candidate := &items[index]
+		if !ownedBy(candidate.Metadata, "Order", orderName) {
+			continue
+		}
+		if latest == nil || candidate.Metadata.CreationTimestamp > latest.Metadata.CreationTimestamp {
+			latest = candidate
+		}
+	}
+	return latest
+}
+
+func ownedBy(metadata resourceMetadata, kind, name string) bool {
+	for _, owner := range metadata.OwnerReferences {
+		if owner.Kind == kind && owner.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func buildCertificateProgress(certificate certificateResource, request *certificateRequestResource, order *orderResource, challenge *challengeResource) certificateProgressView {
+	steps := []certificateProgressStep{
+		{Name: "Certificate configured", State: "Complete", Class: "progress-complete", Detail: "cert-manager accepted the certificate configuration."},
+		{Name: "Certificate request", State: "Waiting", Class: "progress-pending", Detail: "Waiting for cert-manager to create a CertificateRequest."},
+		{Name: "ACME order", State: "Waiting", Class: "progress-pending", Detail: "Waiting for the certificate request."},
+		{Name: "DNS validation", State: "Waiting", Class: "progress-pending", Detail: "Waiting for an ACME DNS-01 challenge."},
+		{Name: "Certificate ready", State: "Waiting", Class: "progress-pending", Detail: "The bootstrap self-signed certificate remains active."},
+	}
+
+	readyCondition := findCondition(certificate.Status.Conditions, "Ready")
+	issuingCondition := findCondition(certificate.Status.Conditions, "Issuing")
+	ready := readyCondition != nil && readyCondition.Status == "True"
+
+	if request != nil {
+		steps[1] = certificateProgressStep{Name: "Certificate request", State: "In progress", Class: "progress-current", Detail: "The request is waiting for the selected issuer."}
+		if condition := findCondition(request.Status.Conditions, "Approved"); condition != nil && condition.Status == "True" {
+			steps[1].Detail = "The request was approved and sent to the selected issuer."
+		}
+		if condition := findCondition(request.Status.Conditions, "Ready"); condition != nil {
+			if condition.Status == "True" {
+				steps[1] = certificateProgressStep{Name: "Certificate request", State: "Complete", Class: "progress-complete", Detail: "The issuer returned a signed certificate."}
+			} else if condition.Reason == "Failed" {
+				steps[1] = certificateProgressStep{Name: "Certificate request", State: "Problem", Class: "progress-error", Detail: condition.Message}
+			}
+		}
+		if condition := findCondition(request.Status.Conditions, "Denied"); condition != nil && condition.Status == "True" {
+			steps[1] = certificateProgressStep{Name: "Certificate request", State: "Denied", Class: "progress-error", Detail: condition.Message}
+		}
+	}
+
+	if order != nil {
+		switch strings.ToLower(order.Status.State) {
+		case "valid":
+			steps[2] = certificateProgressStep{Name: "ACME order", State: "Complete", Class: "progress-complete", Detail: "The ACME server validated and completed the order."}
+		case "invalid", "errored", "expired", "revoked":
+			steps[2] = certificateProgressStep{Name: "ACME order", State: "Problem", Class: "progress-error", Detail: fallbackText(order.Status.Reason, "The ACME order failed.")}
+		default:
+			steps[2] = certificateProgressStep{Name: "ACME order", State: "In progress", Class: "progress-current", Detail: fallbackText(order.Status.Reason, "The ACME server is processing the order.")}
+		}
+	}
+
+	if challenge != nil {
+		switch strings.ToLower(challenge.Status.State) {
+		case "valid":
+			steps[3] = certificateProgressStep{Name: "DNS validation", State: "Complete", Class: "progress-complete", Detail: "The DNS-01 challenge was validated."}
+		case "invalid", "expired", "revoked":
+			steps[3] = certificateProgressStep{Name: "DNS validation", State: "Problem", Class: "progress-error", Detail: fallbackText(challenge.Status.Reason, "The DNS-01 challenge failed.")}
+		default:
+			detail := fallbackText(challenge.Status.Reason, "Waiting for the DNS-01 challenge to propagate.")
+			if challenge.Status.Presented && challenge.Status.Reason == "" {
+				detail = "The DNS record was presented; waiting for propagation and validation."
+			}
+			steps[3] = certificateProgressStep{Name: "DNS validation", State: "In progress", Class: "progress-current", Detail: detail}
+		}
+	} else if order != nil && strings.EqualFold(order.Status.State, "valid") {
+		steps[3] = certificateProgressStep{Name: "DNS validation", State: "Complete", Class: "progress-complete", Detail: "ACME validation completed; the Challenge resource has been cleaned up."}
+	}
+
+	if ready {
+		for index := 0; index < len(steps)-1; index++ {
+			if steps[index].Class == "progress-pending" || steps[index].Class == "progress-current" {
+				steps[index].State = "Complete"
+				steps[index].Class = "progress-complete"
+			}
+		}
+		steps[4] = certificateProgressStep{Name: "Certificate ready", State: "Complete", Class: "progress-complete", Detail: "The issued certificate is active and will renew automatically."}
+	} else {
+		detail := "cert-manager is preparing the certificate."
+		if issuingCondition != nil {
+			detail = fallbackText(issuingCondition.Message, detail)
+			if issuingCondition.Reason == "IncorrectIssuer" {
+				detail = "Replacing the bootstrap self-signed certificate with one from the selected issuer."
+			}
+		}
+		steps[4] = certificateProgressStep{Name: "Certificate ready", State: "In progress", Class: "progress-current", Detail: detail}
+	}
+
+	return certificateProgressView{Visible: true, InProgress: !ready, Steps: steps}
+}
+
+func findCondition(conditions []certificateCondition, conditionType string) *certificateCondition {
+	for index := range conditions {
+		if conditions[index].Type == conditionType {
+			return &conditions[index]
+		}
+	}
+	return nil
+}
+
+func fallbackText(value, fallback string) string {
+	if strings.TrimSpace(value) == "" {
+		return fallback
+	}
+	return value
 }
 
 func issuerReadiness(conditions []certificateCondition) (bool, string) {

@@ -2,7 +2,7 @@ global:
   smtpAdmin:
     image:
       repository: ghcr.io/roach0816/smtp-admin
-      tag: "0.7.1"
+      tag: "0.8.0"
       pullPolicy: IfNotPresent
     listenAddress: ":8443"
     httpListenAddress: ":8080"
@@ -117,7 +117,9 @@ mail:
         - 172.16.0.0/12
         - 192.168.0.0/16
 
-  externalTrafficPolicy: Cluster
+  # Postfix authorizes relay clients by source CIDR. Preserve the originating
+  # LAN address so K3s/MetalLB does not replace it with a cluster address.
+  externalTrafficPolicy: Local
 
   # SMTP runtime settings and credentials intentionally do not live in Git.
   # The first-run wizard writes all of them to smtp-runtime-config.

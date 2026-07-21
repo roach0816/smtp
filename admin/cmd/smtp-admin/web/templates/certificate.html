@@ -7,6 +7,7 @@
   {{template "alerts" .}}
   {{if .CertificateError}}<div class="alert warning" role="status">Certificate status is unavailable: {{.CertificateError}}</div>{{end}}
   {{if .IssuerError}}<div class="alert warning" role="status">Issuer discovery is unavailable: {{.IssuerError}}</div>{{end}}
+  {{if .ProgressError}}<div class="alert warning" role="status">Issuance progress is partially unavailable: {{.ProgressError}}</div>{{end}}
 
   <div class="certificate-card">
     <div class="certificate-heading">
@@ -40,6 +41,29 @@
       {{end}}
     </div>
   </div>
+
+  {{if .CertificateProgress.Visible}}
+  <div class="issuance-card">
+    <div class="certificate-heading">
+      <div>
+        <p class="eyebrow">cert-manager</p>
+        <h2>Issuance progress</h2>
+      </div>
+      {{if .CertificateProgress.InProgress}}<span class="muted">Refreshing every 5 seconds</span>{{end}}
+    </div>
+    <ol class="issuance-steps">
+      {{range .CertificateProgress.Steps}}
+      <li class="{{.Class}}">
+        <span class="progress-marker" aria-hidden="true"></span>
+        <div>
+          <div class="progress-title"><strong>{{.Name}}</strong><span>{{.State}}</span></div>
+          <p>{{.Detail}}</p>
+        </div>
+      </li>
+      {{end}}
+    </ol>
+  </div>
+  {{end}}
 
   <form method="post" action="/certificate" class="stack">
     <input type="hidden" name="csrf" value="{{.CSRF}}">

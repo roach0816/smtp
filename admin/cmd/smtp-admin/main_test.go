@@ -142,7 +142,7 @@ func TestCountProcessedMessages(t *testing.T) {
 
 func TestTemplatesRender(t *testing.T) {
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.7.1-test" },
+		"appVersion":    func() string { return "0.8.0-test" },
 		"formatTime":    func(int64) string { return "now" },
 		"formatBytes":   formatBytes,
 		"recipientList": func([]queueRecipient) string { return "recipient@example.com" },
@@ -385,6 +385,49 @@ func TestListACMEIssuers(t *testing.T) {
 	}
 }
 
+func TestCertificateIssuanceProgress(t *testing.T) {
+	certificate := certificateResource{Status: certificateStatus{Conditions: []certificateCondition{
+		{Type: "Ready", Status: "False", Reason: "IncorrectIssuer"},
+		{Type: "Issuing", Status: "True", Reason: "IncorrectIssuer", Message: "Issuing certificate as Secret was previously issued by a different Issuer"},
+	}}}
+	request := &certificateRequestResource{Status: certificateRequestStatus{Conditions: []certificateCondition{{Type: "Approved", Status: "True"}}}}
+	order := &orderResource{Status: orderStatus{State: "pending"}}
+	challenge := &challengeResource{Status: challengeStatus{State: "pending", Presented: true, Processing: true, Reason: "Waiting for DNS-01 challenge propagation"}}
+
+	progress := buildCertificateProgress(certificate, request, order, challenge)
+	if !progress.Visible || !progress.InProgress || len(progress.Steps) != 5 {
+		t.Fatalf("unexpected progress summary: %#v", progress)
+	}
+	if progress.Steps[1].Class != "progress-current" || !strings.Contains(progress.Steps[1].Detail, "approved") {
+		t.Fatalf("unexpected request step: %#v", progress.Steps[1])
+	}
+	if progress.Steps[3].Class != "progress-current" || !strings.Contains(progress.Steps[3].Detail, "propagation") {
+		t.Fatalf("unexpected challenge step: %#v", progress.Steps[3])
+	}
+	if !strings.Contains(progress.Steps[4].Detail, "bootstrap self-signed") {
+		t.Fatalf("IncorrectIssuer was not explained: %#v", progress.Steps[4])
+	}
+}
+
+func TestCompletedCertificateProgressInfersCleanedChallenge(t *testing.T) {
+	certificate := certificateResource{Status: certificateStatus{Conditions: []certificateCondition{{Type: "Ready", Status: "True"}}}}
+	request := &certificateRequestResource{Status: certificateRequestStatus{Conditions: []certificateCondition{{Type: "Ready", Status: "True"}}}}
+	order := &orderResource{Status: orderStatus{State: "valid"}}
+
+	progress := buildCertificateProgress(certificate, request, order, nil)
+	if progress.InProgress {
+		t.Fatal("ready certificate should not auto-refresh")
+	}
+	for _, step := range progress.Steps {
+		if step.Class != "progress-complete" {
+			t.Fatalf("step was not complete: %#v", step)
+		}
+	}
+	if !strings.Contains(progress.Steps[3].Detail, "cleaned up") {
+		t.Fatalf("cleaned Challenge was not explained: %#v", progress.Steps[3])
+	}
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (function roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
@@ -397,7 +440,7 @@ func TestWriteUIPreview(t *testing.T) {
 		t.Skip("SMTP_ADMIN_PREVIEW_DIR is not set")
 	}
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.7.1-preview" },
+		"appVersion":    func() string { return "0.8.0-preview" },
 		"formatTime":    func(int64) string { return "2026-07-21 09:45 EDT" },
 		"formatBytes":   formatBytes,
 		"recipientList": func(recipients []queueRecipient) string { return recipients[0].Address },
@@ -410,6 +453,12 @@ func TestWriteUIPreview(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(directory, "static"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	previewProgress := buildCertificateProgress(
+		certificateResource{Status: certificateStatus{Conditions: []certificateCondition{{Type: "Ready", Status: "True"}}}},
+		&certificateRequestResource{Status: certificateRequestStatus{Conditions: []certificateCondition{{Type: "Ready", Status: "True"}}}},
+		&orderResource{Status: orderStatus{State: "valid"}},
+		nil,
+	)
 	previews := map[string]struct {
 		name string
 		data pageData
@@ -417,10 +466,11 @@ func TestWriteUIPreview(t *testing.T) {
 		"index.html":  {name: "setup", data: pageData{Title: "First-run setup", CSRF: "preview", Config: defaultConfig()}},
 		"config.html": {name: "config", data: pageData{Title: "Configuration", CSRF: "preview", Config: defaultConfig(), Configured: true, Authenticated: true}},
 		"certificate.html": {name: "certificate", data: pageData{Title: "HTTPS certificate", CSRF: "preview", Authenticated: true,
-			Certificate:       certificateView{State: "Ready", StateClass: "status-ready", Mode: "Managed by cert-manager", DNSNames: "smtp2.roach3s.com", Issuer: "ClusterIssuer letsencrypt-production", Expires: "Oct 18, 2026 at 10:00 AM EDT", RenewalTime: "Sep 18, 2026 at 10:00 AM EDT", Managed: true, CanRenew: true, CanRemove: true},
-			CertificateConfig: certificateConfig{DNSName: "smtp2.roach3s.com", IssuerName: "letsencrypt-production", IssuerKind: "ClusterIssuer"},
-			IssuerOptions:     []issuerOption{{Value: "ClusterIssuer/letsencrypt-production", Label: "Let's Encrypt production — ClusterIssuer letsencrypt-production", Name: "letsencrypt-production", Kind: "ClusterIssuer", Status: "Ready", Ready: true, Selected: true}},
-			HasReadyIssuer:    true,
+			Certificate:         certificateView{State: "Ready", StateClass: "status-ready", Mode: "Managed by cert-manager", DNSNames: "smtp2.roach3s.com", Issuer: "ClusterIssuer letsencrypt-production", Expires: "Oct 18, 2026 at 10:00 AM EDT", RenewalTime: "Sep 18, 2026 at 10:00 AM EDT", Managed: true, CanRenew: true, CanRemove: true},
+			CertificateConfig:   certificateConfig{DNSName: "smtp2.roach3s.com", IssuerName: "letsencrypt-production", IssuerKind: "ClusterIssuer"},
+			IssuerOptions:       []issuerOption{{Value: "ClusterIssuer/letsencrypt-production", Label: "Let's Encrypt production — ClusterIssuer letsencrypt-production", Name: "letsencrypt-production", Kind: "ClusterIssuer", Status: "Ready", Ready: true, Selected: true}},
+			HasReadyIssuer:      true,
+			CertificateProgress: previewProgress,
 		}},
 		"queue.html": {name: "queue", data: pageData{
 			Title: "Mail queue", CSRF: "preview", Authenticated: true, QueueCount: 2, QueueBytes: 14336, Deferred: 1, Processed24h: 27,
