@@ -35,6 +35,10 @@ external identity provider, analytics, or telemetry.
 - Postfix image: `boky/postfix:5.1.0`, including native ARM64 support
 - Admin image: `ghcr.io/roach0816/smtp-admin:0.3.0`
 
+The pinned upstream Postfix chart is vendored at
+`deploy/smtp/charts/mail-5.1.0.tgz`. Rancher Fleet requires local Helm-chart
+dependencies to be committed under the chart's `charts/` directory.
+
 Both LoadBalancer Services accept only RFC1918 source ranges. Narrow those
 ranges to the actual LAN subnet in
 [`deploy/smtp/values.yaml`](deploy/smtp/values.yaml) when practical. Never
