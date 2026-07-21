@@ -75,9 +75,44 @@ func TestValidSetupCSRF(t *testing.T) {
 	}
 }
 
+func TestCountProcessedMessages(t *testing.T) {
+	now := time.Date(2026, time.July, 21, 15, 0, 0, 0, time.UTC)
+	line := func(timestamp time.Time, service, queueID, status string) string {
+		return timestamp.Format(time.RFC3339Nano) + " smtp postfix/" + service + "[42]: " + queueID + ": to=<recipient@example.com>, status=" + status + "\n"
+	}
+	directory := t.TempDir()
+	current := filepath.Join(directory, "mail.log")
+	rotated := current + ".1"
+	currentLog := strings.Join([]string{
+		line(now.Add(-time.Hour), "smtp", "A31F42C900", "sent"),
+		line(now.Add(-30*time.Minute), "smtp", "A31F42C900", "sent"), // second recipient, same message
+		line(now.Add(-2*time.Hour), "lmtp", "B84719D122", "sent"),
+		line(now.Add(-3*time.Hour), "smtp", "C94719D133", "deferred"),
+		"not a structured log line\n",
+	}, "")
+	rotatedLog := strings.Join([]string{
+		line(now.Add(-23*time.Hour), "smtp", "A31F42C900", "sent"), // duplicate across rotation
+		line(now.Add(-25*time.Hour), "smtp", "D94719D144", "sent"), // outside the window
+	}, "")
+	if err := os.WriteFile(current, []byte(currentLog), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rotated, []byte(rotatedLog), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := countProcessedMessages(now, current, rotated, filepath.Join(directory, "missing.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != 2 {
+		t.Fatalf("processed messages = %d, want 2", got)
+	}
+}
+
 func TestTemplatesRender(t *testing.T) {
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.3.1-test" },
+		"appVersion":    func() string { return "0.4.0-test" },
 		"formatTime":    func(int64) string { return "now" },
 		"formatBytes":   formatBytes,
 		"recipientList": func([]queueRecipient) string { return "recipient@example.com" },
@@ -165,7 +200,7 @@ func TestWriteUIPreview(t *testing.T) {
 		t.Skip("SMTP_ADMIN_PREVIEW_DIR is not set")
 	}
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.3.1-preview" },
+		"appVersion":    func() string { return "0.4.0-preview" },
 		"formatTime":    func(int64) string { return "2026-07-21 09:45 EDT" },
 		"formatBytes":   formatBytes,
 		"recipientList": func(recipients []queueRecipient) string { return recipients[0].Address },
@@ -185,7 +220,7 @@ func TestWriteUIPreview(t *testing.T) {
 		"index.html":  {name: "setup", data: pageData{Title: "First-run setup", CSRF: "preview", Config: defaultConfig()}},
 		"config.html": {name: "config", data: pageData{Title: "Configuration", CSRF: "preview", Config: defaultConfig(), Configured: true, Authenticated: true}},
 		"queue.html": {name: "queue", data: pageData{
-			Title: "Mail queue", CSRF: "preview", Authenticated: true, QueueCount: 2, QueueBytes: 14336, Deferred: 1,
+			Title: "Mail queue", CSRF: "preview", Authenticated: true, QueueCount: 2, QueueBytes: 14336, Deferred: 1, Processed24h: 27,
 			Queue: []queueMessage{
 				{QueueName: "active", QueueID: "A31F42C900", ArrivalTime: time.Now().Unix(), MessageSize: 4096, Sender: "alerts@roach3s.com", Recipients: []queueRecipient{{Address: "admin@example.com"}}},
 				{QueueName: "deferred", QueueID: "B84719D122", ArrivalTime: time.Now().Add(-20 * time.Minute).Unix(), MessageSize: 10240, Sender: "system@colinroach.com", Recipients: []queueRecipient{{Address: "recipient@example.net", DelayReason: "Connection timed out while contacting the upstream relay."}}},

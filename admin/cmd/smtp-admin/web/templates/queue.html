@@ -13,11 +13,13 @@
   </div>
   {{template "alerts" .}}
   {{if .QueueError}}<div class="alert warning" role="status">{{.QueueError}}</div>{{end}}
+  {{if .StatsError}}<div class="alert warning" role="status">Processed-message statistics are unavailable: {{.StatsError}}</div>{{end}}
 
   <div class="stats">
     <article><strong>{{.QueueCount}}</strong><span>Messages</span></article>
     <article><strong>{{formatBytes .QueueBytes}}</strong><span>Queued data</span></article>
     <article><strong>{{.Deferred}}</strong><span>Deferred</span></article>
+    <article title="Unique messages successfully relayed by Postfix"><strong>{{.Processed24h}}</strong><span>Processed (24h)</span></article>
   </div>
 
   {{if .Queue}}
@@ -64,4 +66,3 @@
 </section>
 {{template "foot" .}}
 {{end}}
-

@@ -2,7 +2,7 @@ global:
   smtpAdmin:
     image:
       repository: ghcr.io/roach0816/smtp-admin
-      tag: "0.3.1"
+      tag: "0.4.0"
       pullPolicy: IfNotPresent
     listenAddress: ":8443"
     configSecret: smtp-runtime-config
@@ -137,6 +137,40 @@ mail:
   extraVolumes:
     - name: smtp-admin-tmp
       emptyDir: {}
+    - name: smtp-admin-logging
+      configMap:
+        name: smtp-relay-admin-logging
+        defaultMode: 0444
+        items:
+          - key: maillog.conf
+            path: maillog.conf
+            mode: 0444
+          - key: logrotate.conf
+            path: logrotate.conf
+            mode: 0444
+          - key: logrotate.sh
+            path: logrotate.sh
+            mode: 0755
+
+  # Persist a compact plain-text delivery log beside the Postfix queue. The
+  # admin sidecar reads the current and last rotated files for its 24-hour
+  # processed-message count; no database or metrics exporter is required.
+  extraVolumeMounts:
+    - name: smtp-relay
+      mountPath: /var/log/smtp-admin
+      subPath: logs
+    - name: smtp-admin-logging
+      mountPath: /etc/rsyslog.d/smtp-admin-maillog.conf
+      subPath: maillog.conf
+      readOnly: true
+    - name: smtp-admin-logging
+      mountPath: /etc/logrotate.d/smtp-admin-mail.conf
+      subPath: logrotate.conf
+      readOnly: true
+    - name: smtp-admin-logging
+      mountPath: /etc/cron.hourly/smtp-admin-logrotate
+      subPath: logrotate.sh
+      readOnly: true
 
   # The upstream chart templates this string in the child-chart context.
   extraContainers: |
@@ -196,6 +230,10 @@ mail:
           subPath: spool
         - name: smtp-admin-tmp
           mountPath: /tmp
+        - name: smtp-relay
+          mountPath: /var/log/smtp-admin
+          subPath: logs
+          readOnly: true
       resources:
         {{- toYaml .Values.global.smtpAdmin.resources | nindent 8 }}
 

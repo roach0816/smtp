@@ -1,0 +1,29 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: smtp-relay-admin-logging
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "smtp-relay.labels" . | nindent 4 }}
+data:
+  maillog.conf: |
+    template(name="smtpAdminLogPath" type="string" string="/var/log/smtp-admin/mail.log")
+    template(name="smtpAdminLogLine" type="string" string="%timereported:::date-rfc3339% %hostname% %syslogtag%%msg%\n")
+    if ($syslogfacility == '2') or ($programname == 'postfix') then {
+      action(type="omfile" DynaFile="smtpAdminLogPath" template="smtpAdminLogLine" DirCreateMode="0755" FileCreateMode="0644")
+    }
+  logrotate.conf: |
+    /var/log/smtp-admin/mail.log {
+      copytruncate
+      daily
+      rotate 2
+      delaycompress
+      compress
+      missingok
+      notifempty
+      maxage 3
+    }
+  logrotate.sh: |
+    #!/bin/sh
+    set -e
+    exec /usr/sbin/logrotate /etc/logrotate.d/smtp-admin-mail.conf

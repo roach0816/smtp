@@ -55,7 +55,7 @@ button:hover, .button:hover { background: #edf2ef; }
 .alert.success { color: #155a42; background: #ebf8f1; border-color: #acd8c4; }
 .alert.warning { color: #704b09; background: #fff7e5; border-color: #e8ca89; }
 .title-row { display: flex; justify-content: space-between; align-items: end; gap: 20px; }
-.stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin: 24px 0; }
+.stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin: 24px 0; }
 .stats article { padding: 20px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
 .stats strong { display: block; font-size: 1.65rem; }
 .stats span { color: var(--muted); }

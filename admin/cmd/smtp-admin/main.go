@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -43,6 +44,7 @@ const (
 	passwordIterations = 600_000
 	sessionLifetime    = 8 * time.Hour
 	commandTimeout     = 15 * time.Second
+	mailLogPath        = "/var/log/smtp-admin/mail.log"
 )
 
 // version is replaced at build time from the repository's VERSION file.
@@ -54,6 +56,7 @@ var (
 	timezonePattern = regexp.MustCompile(`^[A-Za-z0-9_+./-]{1,80}$`)
 	restrictPattern = regexp.MustCompile(`^[A-Za-z0-9_, ]{1,500}$`)
 	queueIDPattern  = regexp.MustCompile(`^[A-Za-z0-9]{5,64}$`)
+	sentLogPattern  = regexp.MustCompile(`(?i)\bpostfix/(?:smtp|lmtp)\[[0-9]+\]:\s+([a-z0-9]{5,64}):.*\bstatus=sent\b`)
 )
 
 //go:embed web/templates/*.html web/static/*
@@ -96,6 +99,8 @@ type pageData struct {
 	QueueCount    int
 	QueueBytes    int64
 	Deferred      int
+	Processed24h  int
+	StatsError    string
 	AdminPort     string
 	ShowSecrets   bool
 	Authenticated bool
@@ -465,6 +470,7 @@ func (a *app) configPost(w http.ResponseWriter, r *http.Request) {
 func (a *app) queueGet(w http.ResponseWriter, r *http.Request) {
 	session, _ := a.sessions.fromRequest(r)
 	messages, err := loadQueue(r.Context())
+	processed, statsErr := countProcessedMessages(time.Now(), mailLogPath, mailLogPath+".1")
 	data := pageData{
 		Title:         "Mail queue",
 		CSRF:          session.CSRF,
@@ -472,9 +478,13 @@ func (a *app) queueGet(w http.ResponseWriter, r *http.Request) {
 		Notice:        r.URL.Query().Get("notice"),
 		Queue:         messages,
 		QueueCount:    len(messages),
+		Processed24h:  processed,
 	}
 	if err != nil {
 		data.QueueError = err.Error()
+	}
+	if statsErr != nil {
+		data.StatsError = statsErr.Error()
 	}
 	for _, message := range messages {
 		data.QueueBytes += message.MessageSize
@@ -773,6 +783,51 @@ func loadQueue(parent context.Context) ([]queueMessage, error) {
 	}
 	sort.Slice(messages, func(i, j int) bool { return messages[i].ArrivalTime > messages[j].ArrivalTime })
 	return messages, nil
+}
+
+// countProcessedMessages counts unique queue IDs successfully handed off by
+// Postfix during the preceding 24 hours. A single message can produce several
+// status=sent lines when it has multiple recipients, so queue IDs are
+// de-duplicated across the current and most recently rotated log files.
+func countProcessedMessages(now time.Time, paths ...string) (int, error) {
+	cutoff := now.Add(-24 * time.Hour)
+	processed := make(map[string]struct{})
+	for _, path := range paths {
+		file, err := os.Open(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return 0, fmt.Errorf("read delivery statistics: %w", err)
+		}
+
+		scanner := bufio.NewScanner(file)
+		scanner.Buffer(make([]byte, 64*1024), 1<<20)
+		for scanner.Scan() {
+			line := scanner.Text()
+			separator := strings.IndexByte(line, ' ')
+			if separator < 1 {
+				continue
+			}
+			timestamp, err := time.Parse(time.RFC3339Nano, line[:separator])
+			if err != nil || timestamp.Before(cutoff) || timestamp.After(now) {
+				continue
+			}
+			match := sentLogPattern.FindStringSubmatch(line[separator+1:])
+			if len(match) == 2 {
+				processed[strings.ToUpper(match[1])] = struct{}{}
+			}
+		}
+		scanErr := scanner.Err()
+		closeErr := file.Close()
+		if scanErr != nil {
+			return 0, fmt.Errorf("scan delivery statistics: %w", scanErr)
+		}
+		if closeErr != nil {
+			return 0, fmt.Errorf("close delivery statistics: %w", closeErr)
+		}
+	}
+	return len(processed), nil
 }
 
 func runPostfixCommand(parent context.Context, name string, args ...string) ([]byte, error) {
