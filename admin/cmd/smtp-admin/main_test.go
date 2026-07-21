@@ -7,8 +7,11 @@ import (
 	"html/template"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -52,9 +55,29 @@ func TestSecretDataPreservesPassword(t *testing.T) {
 	}
 }
 
+func TestValidSetupCSRF(t *testing.T) {
+	token := strings.Repeat("a", 48)
+	request := func(value string) *http.Request {
+		body := url.Values{"csrf": {value}}.Encode()
+		r := httptest.NewRequest(http.MethodPost, "/setup", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		return r
+	}
+
+	if !validSetupCSRF(request(token), token) {
+		t.Fatal("matching server-held setup token was rejected")
+	}
+	if validSetupCSRF(request(strings.Repeat("b", 48)), token) {
+		t.Fatal("mismatched setup token was accepted")
+	}
+	if validSetupCSRF(request("short"), "short") {
+		t.Fatal("short setup token was accepted")
+	}
+}
+
 func TestTemplatesRender(t *testing.T) {
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.3.0-test" },
+		"appVersion":    func() string { return "0.3.1-test" },
 		"formatTime":    func(int64) string { return "now" },
 		"formatBytes":   formatBytes,
 		"recipientList": func([]queueRecipient) string { return "recipient@example.com" },
@@ -142,7 +165,7 @@ func TestWriteUIPreview(t *testing.T) {
 		t.Skip("SMTP_ADMIN_PREVIEW_DIR is not set")
 	}
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.3.0-preview" },
+		"appVersion":    func() string { return "0.3.1-preview" },
 		"formatTime":    func(int64) string { return "2026-07-21 09:45 EDT" },
 		"formatBytes":   formatBytes,
 		"recipientList": func(recipients []queueRecipient) string { return recipients[0].Address },

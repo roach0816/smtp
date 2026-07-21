@@ -2,7 +2,7 @@
 
 This repository deploys a Postfix-to-Amazon-SES relay through Rancher
 Continuous Delivery (Fleet), together with a small local administration UI.
-The current application release is **0.3.0**.
+The current application release is **0.3.1**.
 The UI provides:
 
 1. A first-run configuration wizard and ongoing configuration editor.
@@ -33,7 +33,7 @@ external identity provider, analytics, or telemetry.
 - Admin Service: `LoadBalancer`, HTTPS/TCP 8443
 - Queue: 1 Gi persistent volume
 - Postfix image: `boky/postfix:5.1.0`, including native ARM64 support
-- Admin image: `ghcr.io/roach0816/smtp-admin:0.3.0`
+- Admin image: `ghcr.io/roach0816/smtp-admin:0.3.1`
 
 The pinned upstream Postfix chart is vendored at
 `deploy/smtp/charts/mail-5.1.0.tgz`. Rancher Fleet requires local Helm-chart
@@ -75,7 +75,7 @@ Pushing the `admin/` directory to `main` starts
 ARM64/AMD64 image to:
 
 ```text
-ghcr.io/roach0816/smtp-admin:0.3.0
+ghcr.io/roach0816/smtp-admin:0.3.1
 ```
 
 Before deploying, confirm the workflow completed and make the GHCR package
@@ -213,8 +213,9 @@ the root value. Run this before committing a release:
 ```
 
 The image workflow runs the same check and refuses to publish mismatched or
-malformed versions. Release `0.3.0` is a MINOR increment from `0.2.0` because it
-adds versioned release behavior without introducing an incompatible upgrade.
+malformed versions. Release `0.3.1` is a FIX increment from `0.3.0` because it
+keeps the first-run request token on the server, allowing setup to work when a
+browser declines cookies while using the self-signed local certificate.
 
 ## Operations
 

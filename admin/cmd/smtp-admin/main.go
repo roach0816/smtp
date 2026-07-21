@@ -66,6 +66,7 @@ type app struct {
 	authSecret    string
 	tlsSecret     string
 	podName       string
+	setupCSRF     string
 	sessions      *sessionStore
 	loginAttempts *attemptStore
 }
@@ -152,6 +153,11 @@ func main() {
 		logger.Fatalf("parse templates: %v", err)
 	}
 
+	setupCSRF, err := randomToken(24)
+	if err != nil {
+		logger.Fatalf("create first-run setup token: %v", err)
+	}
+
 	a := &app{
 		kube:          kube,
 		templates:     templates,
@@ -159,6 +165,7 @@ func main() {
 		authSecret:    envOr("AUTH_SECRET", "smtp-admin-auth"),
 		tlsSecret:     envOr("TLS_SECRET", "smtp-admin-tls"),
 		podName:       envOr("POD_NAME", "smtp-relay-0"),
+		setupCSRF:     setupCSRF,
 		sessions:      newSessionStore(),
 		loginAttempts: newAttemptStore(),
 	}
@@ -269,13 +276,7 @@ func (a *app) setupGet(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return
 	}
-	csrf, err := randomToken(24)
-	if err != nil {
-		http.Error(w, "could not create setup token", http.StatusInternalServerError)
-		return
-	}
-	http.SetCookie(w, &http.Cookie{Name: "smtp_setup_csrf", Value: csrf, Path: "/setup", HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode, MaxAge: 900})
-	a.render(w, "setup", pageData{Title: "First-run setup", Config: defaultConfig(), CSRF: csrf}, http.StatusOK)
+	a.render(w, "setup", pageData{Title: "First-run setup", Config: defaultConfig(), CSRF: a.setupCSRF}, http.StatusOK)
 }
 
 func (a *app) setupPost(w http.ResponseWriter, r *http.Request) {
@@ -291,7 +292,7 @@ func (a *app) setupPost(w http.ResponseWriter, r *http.Request) {
 	if err := parseLimitedForm(w, r); err != nil {
 		return
 	}
-	if !validSetupCSRF(r) {
+	if !validSetupCSRF(r, a.setupCSRF) {
 		http.Error(w, "invalid setup request token", http.StatusForbidden)
 		return
 	}
@@ -323,7 +324,6 @@ func (a *app) setupPost(w http.ResponseWriter, r *http.Request) {
 		a.render(w, "setup", pageData{Title: "First-run setup", Config: config, Error: "Could not save administrator password: " + err.Error(), CSRF: r.FormValue("csrf")}, http.StatusInternalServerError)
 		return
 	}
-	http.SetCookie(w, &http.Cookie{Name: "smtp_setup_csrf", Value: "", Path: "/setup", HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode, MaxAge: -1})
 	a.render(w, "restarting", pageData{Title: "Setup complete", Notice: "Configuration saved. Postfix is restarting with the new settings."}, http.StatusOK)
 	a.restartPodSoon()
 }
@@ -834,13 +834,9 @@ func validCSRF(r *http.Request, session session) bool {
 	return len(provided) == len(session.CSRF) && subtle.ConstantTimeCompare([]byte(provided), []byte(session.CSRF)) == 1
 }
 
-func validSetupCSRF(r *http.Request) bool {
-	cookie, err := r.Cookie("smtp_setup_csrf")
-	if err != nil {
-		return false
-	}
+func validSetupCSRF(r *http.Request, expected string) bool {
 	provided := r.FormValue("csrf")
-	return len(provided) == len(cookie.Value) && len(provided) >= 32 && subtle.ConstantTimeCompare([]byte(provided), []byte(cookie.Value)) == 1
+	return len(provided) == len(expected) && len(provided) >= 32 && subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) == 1
 }
 
 func redirectNotice(w http.ResponseWriter, r *http.Request, path, notice string) {
