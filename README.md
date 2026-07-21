@@ -2,7 +2,7 @@
 
 This repository deploys a Postfix-to-Amazon-SES relay through Rancher
 Continuous Delivery (Fleet), together with a small local administration UI.
-The current application release is **0.6.0**.
+The current application release is **0.7.0**.
 The UI provides:
 
 1. A first-run configuration wizard and ongoing configuration editor.
@@ -34,7 +34,7 @@ external identity provider, analytics, or telemetry.
 - Admin Service: `LoadBalancer`, HTTP/TCP 80 redirecting to HTTPS/TCP 443
 - Queue: 1 Gi persistent volume
 - Postfix image: `boky/postfix:5.1.0`, including native ARM64 support
-- Admin image: `ghcr.io/roach0816/smtp-admin:0.6.0`
+- Admin image: `ghcr.io/roach0816/smtp-admin:0.7.0`
 
 The pinned upstream Postfix chart is vendored at
 `deploy/smtp/charts/mail-5.1.0.tgz`. Rancher Fleet requires local Helm-chart
@@ -76,7 +76,7 @@ Pushing the `admin/` directory to `main` starts
 ARM64/AMD64 image to:
 
 ```text
-ghcr.io/roach0816/smtp-admin:0.6.0
+ghcr.io/roach0816/smtp-admin:0.7.0
 ```
 
 Before deploying, confirm the workflow completed and make the GHCR package
@@ -131,21 +131,21 @@ The temporary deployment endpoints are `smtp2.roach3s.com:25` for SMTP and
 ### Optional: Let's Encrypt through cert-manager
 
 No Certificate settings are stored in `values.yaml`. After the first-run
-wizard, sign in and open **Certificate**. Enter:
-
-- The DNS name to secure, such as `smtp2.roach3s.com`.
-- Whether the existing cert-manager authority is an `Issuer` or
-  `ClusterIssuer`.
-- Its Kubernetes resource name, such as `letsencrypt-production`.
+wizard, sign in and open **Certificate**. Enter the DNS name to secure, such as
+`smtp2.roach3s.com`, then select one of the ready ACME Issuers discovered from
+the cluster. A ready Let's Encrypt production issuer is placed first and
+selected automatically.
 
 Choose **Request or update certificate**. The UI creates the namespaced
 `smtp-relay-admin` Certificate resource, cert-manager writes the keypair to
 `smtp-admin-tls`, and the HTTPS process picks up the issued and subsequently
 renewed keypairs without another deployment or pod restart.
 
-For this LAN-only service, the selected Issuer must already use a DNS-01 ACME
-solver. Provider credentials remain in cert-manager's Kubernetes Secrets and
-are neither shown in the SMTP interface nor committed to this repository.
+For this LAN-only service, the selected Issuer must use a DNS-01 ACME solver.
+If no usable issuer exists, the page says so instead of asking for an obscure
+resource name. Creating the issuer itself depends on the DNS provider hosting
+the domain. Provider credentials remain in cert-manager's Kubernetes Secrets
+and are neither shown in the SMTP interface nor committed to this repository.
 
 The Certificate and Queue pages show readiness, issuer, DNS names, expiration,
 and scheduled renewal time. **Renew now** uses the same status-subresource
@@ -264,10 +264,9 @@ the root value. Run this before committing a release:
 ```
 
 The image workflow runs the same check and refuses to publish mismatched or
-malformed versions. Release `0.6.0` is a MINOR increment from `0.5.0`. It
-includes the shared MetalLB VIP correction and adds web-managed certificate
-configuration, status, and lifecycle controls without changing existing SMTP
-configuration compatibility.
+malformed versions. Release `0.7.0` is a MINOR increment from `0.6.0`. It adds
+automatic discovery and readiness-aware selection of ACME Issuers while
+preserving the web-managed certificate workflow and existing configuration.
 
 ## Operations
 

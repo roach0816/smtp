@@ -6,6 +6,7 @@
   <p class="lede">Request and manage the admin interface certificate through cert-manager. These settings are stored in Kubernetes, not in Git or Helm values.</p>
   {{template "alerts" .}}
   {{if .CertificateError}}<div class="alert warning" role="status">Certificate status is unavailable: {{.CertificateError}}</div>{{end}}
+  {{if .IssuerError}}<div class="alert warning" role="status">Issuer discovery is unavailable: {{.IssuerError}}</div>{{end}}
 
   <div class="certificate-card">
     <div class="certificate-heading">
@@ -44,24 +45,26 @@
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     <fieldset>
       <legend>Let's Encrypt through cert-manager</legend>
-      <p class="muted">Choose an existing cert-manager Issuer or ClusterIssuer that is configured for DNS-01 validation.</p>
+      <p class="muted">The list is discovered from cert-manager automatically and includes ACME issuers only.</p>
       <label>Certificate DNS name
         <input name="dns_name" value="{{.CertificateConfig.DNSName}}" required autocomplete="off" spellcheck="false" placeholder="smtp2.example.com">
       </label>
-      <div class="grid two">
-        <label>Issuer type
-          <select name="issuer_kind">
-            <option value="ClusterIssuer" {{if eq .CertificateConfig.IssuerKind "ClusterIssuer"}}selected{{end}}>ClusterIssuer</option>
-            <option value="Issuer" {{if eq .CertificateConfig.IssuerKind "Issuer"}}selected{{end}}>Issuer in the smtp namespace</option>
-          </select>
-        </label>
-        <label>Issuer name
-          <input name="issuer_name" value="{{.CertificateConfig.IssuerName}}" required autocomplete="off" spellcheck="false" placeholder="letsencrypt-production">
-        </label>
+      <label>Certificate issuer
+        <select name="issuer_ref" required>
+          <option value="" disabled {{if not .HasReadyIssuer}}selected{{end}}>Select a ready ACME issuer</option>
+          {{range .IssuerOptions}}
+          <option value="{{.Value}}" {{if .Selected}}selected{{end}} {{if not .Ready}}disabled{{end}}>{{.Label}} — {{.Status}}</option>
+          {{end}}
+        </select>
+      </label>
+      {{if not .HasReadyIssuer}}
+      <div class="alert warning" role="status">
+        No ready ACME Issuer was found. cert-manager still needs an Issuer configured for the DNS provider that hosts this domain.
       </div>
+      {{end}}
     </fieldset>
     <div class="actions">
-      <button class="primary" type="submit">Request or update certificate</button>
+      <button class="primary" type="submit" {{if not .HasReadyIssuer}}disabled{{end}}>Request or update certificate</button>
     </div>
   </form>
 </section>

@@ -46,6 +46,7 @@ textarea { resize: vertical; }
 input:focus, textarea:focus, select:focus, button:focus-visible, a:focus-visible { outline: 3px solid rgba(23, 107, 77, .24); outline-offset: 2px; }
 button, .button { display: inline-flex; align-items: center; justify-content: center; padding: 9px 13px; border: 1px solid #bac6c0; border-radius: 8px; background: white; color: var(--text); text-decoration: none; cursor: pointer; font-weight: 700; }
 button:hover, .button:hover { background: #edf2ef; }
+button:disabled { cursor: not-allowed; opacity: .55; }
 .primary { border-color: var(--accent); background: var(--accent); color: white; }
 .primary:hover { background: var(--accent-dark); }
 .danger { border-color: #e4bcbc; color: var(--danger); }

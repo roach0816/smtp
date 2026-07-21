@@ -111,6 +111,9 @@ type pageData struct {
 	Certificate       certificateView
 	CertificateError  string
 	CertificateConfig certificateConfig
+	IssuerOptions     []issuerOption
+	IssuerError       string
+	HasReadyIssuer    bool
 	AdminPort         string
 	ShowSecrets       bool
 	Authenticated     bool
@@ -120,6 +123,17 @@ type certificateConfig struct {
 	DNSName    string
 	IssuerName string
 	IssuerKind string
+}
+
+type issuerOption struct {
+	Value       string
+	Label       string
+	Name        string
+	Kind        string
+	Status      string
+	Ready       bool
+	Recommended bool
+	Selected    bool
 }
 
 type certificateView struct {
@@ -658,6 +672,8 @@ func (a *app) certificateGet(w http.ResponseWriter, r *http.Request) {
 			config.DNSName = configFromSecret(secret).Hostname
 		}
 	}
+	issuers, issuerErr := a.kube.listACMEIssuers(r.Context())
+	hasReadyIssuer := selectIssuerOptions(issuers, config)
 	a.render(w, "certificate", pageData{
 		Title:             "HTTPS certificate",
 		CSRF:              session.CSRF,
@@ -665,6 +681,9 @@ func (a *app) certificateGet(w http.ResponseWriter, r *http.Request) {
 		Certificate:       view,
 		CertificateError:  errorString(statusErr),
 		CertificateConfig: config,
+		IssuerOptions:     issuers,
+		IssuerError:       errorString(issuerErr),
+		HasReadyIssuer:    hasReadyIssuer,
 		Authenticated:     true,
 	}, http.StatusOK)
 }
@@ -680,11 +699,24 @@ func (a *app) certificatePost(w http.ResponseWriter, r *http.Request) {
 	}
 	config := certificateConfig{
 		DNSName:    strings.ToLower(strings.TrimSpace(r.FormValue("dns_name"))),
-		IssuerName: strings.TrimSpace(r.FormValue("issuer_name")),
-		IssuerKind: r.FormValue("issuer_kind"),
+		IssuerKind: "ClusterIssuer",
+	}
+	issuerKind, issuerName, ok := strings.Cut(r.FormValue("issuer_ref"), "/")
+	if ok {
+		config.IssuerKind = issuerKind
+		config.IssuerName = issuerName
 	}
 	if err := validateCertificateConfig(config); err != nil {
 		a.renderCertificateForm(w, r, session, config, err.Error(), http.StatusBadRequest)
+		return
+	}
+	issuers, issuerErr := a.kube.listACMEIssuers(r.Context())
+	if issuerErr != nil {
+		a.renderCertificateForm(w, r, session, config, "Could not verify the selected issuer: "+issuerErr.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	if !readyIssuerExists(issuers, config) {
+		a.renderCertificateForm(w, r, session, config, "Select a ready ACME Issuer discovered from this cluster.", http.StatusBadRequest)
 		return
 	}
 	if err := a.kube.upsertCertificate(r.Context(), certificateName, a.tlsSecret, config); err != nil {
@@ -696,6 +728,8 @@ func (a *app) certificatePost(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) renderCertificateForm(w http.ResponseWriter, r *http.Request, userSession session, config certificateConfig, message string, status int) {
 	view, statusErr := a.certificateStatus(r.Context())
+	issuers, issuerErr := a.kube.listACMEIssuers(r.Context())
+	hasReadyIssuer := selectIssuerOptions(issuers, config)
 	a.render(w, "certificate", pageData{
 		Title:             "HTTPS certificate",
 		CSRF:              userSession.CSRF,
@@ -703,8 +737,44 @@ func (a *app) renderCertificateForm(w http.ResponseWriter, r *http.Request, user
 		Certificate:       view,
 		CertificateError:  errorString(statusErr),
 		CertificateConfig: config,
+		IssuerOptions:     issuers,
+		IssuerError:       errorString(issuerErr),
+		HasReadyIssuer:    hasReadyIssuer,
 		Authenticated:     true,
 	}, status)
+}
+
+func selectIssuerOptions(options []issuerOption, config certificateConfig) bool {
+	hasReady := false
+	hasSelection := false
+	for index := range options {
+		option := &options[index]
+		option.Selected = option.Name == config.IssuerName && option.Kind == config.IssuerKind
+		if option.Selected {
+			hasSelection = true
+		}
+		if option.Ready {
+			hasReady = true
+		}
+	}
+	if !hasSelection {
+		for index := range options {
+			if options[index].Ready {
+				options[index].Selected = true
+				break
+			}
+		}
+	}
+	return hasReady
+}
+
+func readyIssuerExists(options []issuerOption, config certificateConfig) bool {
+	for _, option := range options {
+		if option.Ready && option.Name == config.IssuerName && option.Kind == config.IssuerKind {
+			return true
+		}
+	}
+	return false
 }
 
 func validateCertificateConfig(config certificateConfig) error {
@@ -1490,6 +1560,28 @@ type certificateCondition struct {
 	ObservedGeneration int64  `json:"observedGeneration,omitempty"`
 }
 
+type issuerListResource struct {
+	Items []issuerResource `json:"items"`
+}
+
+type issuerResource struct {
+	Metadata resourceMetadata `json:"metadata"`
+	Spec     issuerSpec       `json:"spec"`
+	Status   issuerStatus     `json:"status"`
+}
+
+type issuerSpec struct {
+	ACME *acmeIssuerSpec `json:"acme,omitempty"`
+}
+
+type acmeIssuerSpec struct {
+	Server string `json:"server"`
+}
+
+type issuerStatus struct {
+	Conditions []certificateCondition `json:"conditions"`
+}
+
 type serviceResource struct {
 	Spec   serviceSpec   `json:"spec"`
 	Status serviceStatus `json:"status"`
@@ -1635,6 +1727,93 @@ func (k *kubeClient) deleteCertificate(ctx context.Context, name string) error {
 		return errNotFound
 	}
 	return err
+}
+
+func (k *kubeClient) listACMEIssuers(ctx context.Context) ([]issuerOption, error) {
+	requests := []struct {
+		kind     string
+		endpoint string
+	}{
+		{kind: "ClusterIssuer", endpoint: k.baseURL + "/apis/cert-manager.io/v1/clusterissuers"},
+		{kind: "Issuer", endpoint: fmt.Sprintf("%s/apis/cert-manager.io/v1/namespaces/%s/issuers", k.baseURL, url.PathEscape(k.namespace))},
+	}
+	var options []issuerOption
+	var requestErrors []error
+	for _, candidate := range requests {
+		var list issuerListResource
+		if _, err := k.request(ctx, http.MethodGet, candidate.endpoint, nil, &list); err != nil {
+			requestErrors = append(requestErrors, fmt.Errorf("list %ss: %w", candidate.kind, err))
+			continue
+		}
+		for _, issuer := range list.Items {
+			if issuer.Spec.ACME == nil {
+				continue
+			}
+			ready, status := issuerReadiness(issuer.Status.Conditions)
+			provider := acmeProviderName(issuer.Spec.ACME.Server)
+			recommended := isLetsEncryptProduction(issuer.Spec.ACME.Server)
+			if recommended {
+				provider += " (recommended)"
+			}
+			options = append(options, issuerOption{
+				Value:       candidate.kind + "/" + issuer.Metadata.Name,
+				Label:       provider + " — " + candidate.kind + " " + issuer.Metadata.Name,
+				Name:        issuer.Metadata.Name,
+				Kind:        candidate.kind,
+				Status:      status,
+				Ready:       ready,
+				Recommended: recommended,
+			})
+		}
+	}
+	sort.Slice(options, func(left, right int) bool {
+		if options[left].Ready != options[right].Ready {
+			return options[left].Ready
+		}
+		if options[left].Recommended != options[right].Recommended {
+			return options[left].Recommended
+		}
+		return options[left].Label < options[right].Label
+	})
+	return options, errors.Join(requestErrors...)
+}
+
+func issuerReadiness(conditions []certificateCondition) (bool, string) {
+	for _, condition := range conditions {
+		if condition.Type != "Ready" {
+			continue
+		}
+		if condition.Status == "True" {
+			return true, "Ready"
+		}
+		status := "Not ready"
+		if condition.Reason != "" {
+			status += ": " + condition.Reason
+		}
+		return false, status
+	}
+	return false, "Readiness unknown"
+}
+
+func acmeProviderName(server string) string {
+	parsed, err := url.Parse(server)
+	if err != nil || parsed.Hostname() == "" {
+		return "ACME"
+	}
+	hostname := parsed.Hostname()
+	switch {
+	case hostname == "acme-v02.api.letsencrypt.org":
+		return "Let's Encrypt production"
+	case strings.Contains(hostname, "letsencrypt.org") && strings.Contains(hostname, "staging"):
+		return "Let's Encrypt staging"
+	default:
+		return "ACME " + hostname
+	}
+}
+
+func isLetsEncryptProduction(server string) bool {
+	parsed, err := url.Parse(server)
+	return err == nil && parsed.Hostname() == "acme-v02.api.letsencrypt.org"
 }
 
 // renewCertificate mirrors `cmctl renew`: it adds or replaces the Issuing=True

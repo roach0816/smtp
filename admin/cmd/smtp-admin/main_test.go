@@ -142,7 +142,7 @@ func TestCountProcessedMessages(t *testing.T) {
 
 func TestTemplatesRender(t *testing.T) {
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.6.0-test" },
+		"appVersion":    func() string { return "0.7.0-test" },
 		"formatTime":    func(int64) string { return "now" },
 		"formatBytes":   formatBytes,
 		"recipientList": func([]queueRecipient) string { return "recipient@example.com" },
@@ -344,6 +344,47 @@ func TestUpsertCertificateCreatesWebConfiguration(t *testing.T) {
 	}
 }
 
+func TestListACMEIssuers(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		respond := func(value any) (*http.Response, error) {
+			var body bytes.Buffer
+			_ = json.NewEncoder(&body).Encode(value)
+			return &http.Response{StatusCode: http.StatusOK, Status: http.StatusText(http.StatusOK), Header: make(http.Header), Body: io.NopCloser(&body)}, nil
+		}
+		switch r.URL.Path {
+		case "/apis/cert-manager.io/v1/clusterissuers":
+			return respond(map[string]any{"items": []any{map[string]any{
+				"metadata": map[string]any{"name": "letsencrypt-production"},
+				"spec":     map[string]any{"acme": map[string]any{"server": "https://acme-v02.api.letsencrypt.org/directory"}},
+				"status":   map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": "True"}}},
+			}}})
+		case "/apis/cert-manager.io/v1/namespaces/smtp/issuers":
+			return respond(map[string]any{"items": []any{map[string]any{
+				"metadata": map[string]any{"name": "local-self-signed"},
+				"spec":     map[string]any{"selfSigned": map[string]any{}},
+				"status":   map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": "True"}}},
+			}}})
+		default:
+			return &http.Response{StatusCode: http.StatusNotFound, Status: http.StatusText(http.StatusNotFound), Header: make(http.Header), Body: io.NopCloser(strings.NewReader("not found"))}, nil
+		}
+	})}
+	kube := &kubeClient{baseURL: "https://kubernetes.test", namespace: "smtp", token: "test-token", client: client}
+	options, err := kube.listACMEIssuers(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(options) != 1 {
+		t.Fatalf("ACME issuer options = %d, want 1", len(options))
+	}
+	option := options[0]
+	if !option.Ready || !option.Recommended || option.Value != "ClusterIssuer/letsencrypt-production" || !strings.Contains(option.Label, "Let's Encrypt production") {
+		t.Fatalf("unexpected issuer option: %#v", option)
+	}
+	if !selectIssuerOptions(options, certificateConfig{}) || !options[0].Selected {
+		t.Fatal("the only ready production issuer was not selected automatically")
+	}
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (function roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
@@ -356,7 +397,7 @@ func TestWriteUIPreview(t *testing.T) {
 		t.Skip("SMTP_ADMIN_PREVIEW_DIR is not set")
 	}
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.6.0-preview" },
+		"appVersion":    func() string { return "0.7.0-preview" },
 		"formatTime":    func(int64) string { return "2026-07-21 09:45 EDT" },
 		"formatBytes":   formatBytes,
 		"recipientList": func(recipients []queueRecipient) string { return recipients[0].Address },
@@ -378,6 +419,8 @@ func TestWriteUIPreview(t *testing.T) {
 		"certificate.html": {name: "certificate", data: pageData{Title: "HTTPS certificate", CSRF: "preview", Authenticated: true,
 			Certificate:       certificateView{State: "Ready", StateClass: "status-ready", Mode: "Managed by cert-manager", DNSNames: "smtp2.roach3s.com", Issuer: "ClusterIssuer letsencrypt-production", Expires: "Oct 18, 2026 at 10:00 AM EDT", RenewalTime: "Sep 18, 2026 at 10:00 AM EDT", Managed: true, CanRenew: true, CanRemove: true},
 			CertificateConfig: certificateConfig{DNSName: "smtp2.roach3s.com", IssuerName: "letsencrypt-production", IssuerKind: "ClusterIssuer"},
+			IssuerOptions:     []issuerOption{{Value: "ClusterIssuer/letsencrypt-production", Label: "Let's Encrypt production — ClusterIssuer letsencrypt-production", Name: "letsencrypt-production", Kind: "ClusterIssuer", Status: "Ready", Ready: true, Selected: true}},
+			HasReadyIssuer:    true,
 		}},
 		"queue.html": {name: "queue", data: pageData{
 			Title: "Mail queue", CSRF: "preview", Authenticated: true, QueueCount: 2, QueueBytes: 14336, Deferred: 1, Processed24h: 27,

@@ -55,6 +55,11 @@ rules:
     resourceNames:
       - "smtp-relay-admin"
     verbs: ["get", "update"]
+  # Discover namespaced ACME Issuers for the web selector. Their Secrets are
+  # not readable by this service account.
+  - apiGroups: ["cert-manager.io"]
+    resources: ["issuers"]
+    verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -71,3 +76,31 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: smtp-relay-admin
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: smtp-relay-admin-issuer-reader
+  labels:
+    {{- include "smtp-relay.labels" . | nindent 4 }}
+rules:
+  # ClusterIssuers are cluster-scoped. Only read access is required to build
+  # the status-aware selector in the web interface.
+  - apiGroups: ["cert-manager.io"]
+    resources: ["clusterissuers"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: smtp-relay-admin-issuer-reader
+  labels:
+    {{- include "smtp-relay.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: smtp-relay
+    namespace: {{ .Release.Namespace | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: smtp-relay-admin-issuer-reader
