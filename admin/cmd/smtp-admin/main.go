@@ -45,6 +45,9 @@ const (
 	commandTimeout     = 15 * time.Second
 )
 
+// version is replaced at build time from the repository's VERSION file.
+var version = "dev"
+
 var (
 	domainPattern   = regexp.MustCompile(`(?i)^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$`)
 	hostnamePattern = regexp.MustCompile(`(?i)^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -119,6 +122,7 @@ func main() {
 	}
 
 	funcs := template.FuncMap{
+		"appVersion": func() string { return version },
 		"formatTime": func(epoch int64) string {
 			if epoch == 0 {
 				return "Unknown"
@@ -165,6 +169,7 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", a.health)
+	mux.HandleFunc("GET /version", a.version)
 	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticFiles))))
 	mux.HandleFunc("GET /", a.home)
 	mux.HandleFunc("GET /setup", a.setupGet)
@@ -229,6 +234,12 @@ func (a *app) health(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.WriteString(w, "ok\n")
+}
+
+func (a *app) version(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, version+"\n")
 }
 
 func (a *app) home(w http.ResponseWriter, r *http.Request) {

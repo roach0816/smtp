@@ -2,7 +2,7 @@ global:
   smtpAdmin:
     image:
       repository: ghcr.io/roach0816/smtp-admin
-      tag: "0.2.0"
+      tag: "0.3.0"
       pullPolicy: IfNotPresent
     listenAddress: ":8443"
     configSecret: smtp-runtime-config

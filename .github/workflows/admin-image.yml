@@ -5,6 +5,7 @@ on:
     branches:
       - main
     paths:
+      - VERSION
       - admin/**
       - .github/workflows/admin-image.yml
   workflow_dispatch:
@@ -18,6 +19,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Validate release version
+        id: release
+        shell: bash
+        run: |
+          ./scripts/check-version.sh
+          echo "version=$(tr -d '[:space:]' < VERSION)" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-go@v5
         with:
           go-version-file: admin/go.mod
@@ -38,8 +45,10 @@ jobs:
           file: admin/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
+          build-args: |
+            VERSION=${{ steps.release.outputs.version }}
           tags: |
-            ghcr.io/roach0816/smtp-admin:0.2.0
+            ghcr.io/roach0816/smtp-admin:${{ steps.release.outputs.version }}
             ghcr.io/roach0816/smtp-admin:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max

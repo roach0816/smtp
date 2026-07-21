@@ -2,6 +2,7 @@
 
 This repository deploys a Postfix-to-Amazon-SES relay through Rancher
 Continuous Delivery (Fleet), together with a small local administration UI.
+The current application release is **0.3.0**.
 The UI provides:
 
 1. A first-run configuration wizard and ongoing configuration editor.
@@ -32,7 +33,7 @@ external identity provider, analytics, or telemetry.
 - Admin Service: `LoadBalancer`, HTTPS/TCP 8443
 - Queue: 1 Gi persistent volume
 - Postfix image: `boky/postfix:5.1.0`, including native ARM64 support
-- Admin image: `ghcr.io/roach0816/smtp-admin:0.2.0`
+- Admin image: `ghcr.io/roach0816/smtp-admin:0.3.0`
 
 Both LoadBalancer Services accept only RFC1918 source ranges. Narrow those
 ranges to the actual LAN subnet in
@@ -70,7 +71,7 @@ Pushing the `admin/` directory to `main` starts
 ARM64/AMD64 image to:
 
 ```text
-ghcr.io/roach0816/smtp-admin:0.2.0
+ghcr.io/roach0816/smtp-admin:0.3.0
 ```
 
 Before deploying, confirm the workflow completed and make the GHCR package
@@ -188,6 +189,28 @@ Docker relay available until the DNS TTL expires and clients are verified.
 LAN-only is not a substitute for a firewall. Do not publish ports 25 or 8443
 through a router, public load balancer, tunnel, or reverse proxy without
 adding an appropriate security layer.
+
+## Release numbering
+
+Application releases use `MAJOR.MINOR.FIX` semantic numbering. The root
+[`VERSION`](VERSION) file is the authoritative release number:
+
+- Increment **MAJOR** for incompatible configuration, API, or upgrade changes.
+- Increment **MINOR** for backward-compatible features.
+- Increment **FIX** for backward-compatible corrections and security fixes.
+
+The version is injected into the binary, exposed at `/version`, displayed in
+the UI footer, applied as the OCI image version label, and used as the GHCR
+image tag. Helm's chart version, application version, and admin image tag mirror
+the root value. Run this before committing a release:
+
+```sh
+./scripts/check-version.sh
+```
+
+The image workflow runs the same check and refuses to publish mismatched or
+malformed versions. Release `0.3.0` is a MINOR increment from `0.2.0` because it
+adds versioned release behavior without introducing an incompatible upgrade.
 
 ## Operations
 
