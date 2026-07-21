@@ -63,6 +63,22 @@ button:hover, .button:hover { background: #edf2ef; }
 .endpoint-card h2, .endpoint-card p { margin-bottom: 0; }
 .dns-mapping { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 12px 14px; border-radius: 9px; background: #edf2ef; }
 .dns-mapping code { font-size: .9rem; font-weight: 700; }
+.certificate-card { margin: 0 0 24px; padding: 20px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+.certificate-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 20px; }
+.certificate-heading h2, .certificate-heading p { margin-bottom: 0; }
+.certificate-status { flex: none; display: inline-block; padding: 5px 9px; border-radius: 999px; font-size: .75rem; font-weight: 800; }
+.status-ready { color: #155a42; background: #dff3e9; }
+.status-warning { color: #704b09; background: #fff0c9; }
+.status-error { color: #7e1f1f; background: #ffe2e2; }
+.status-neutral { color: #425149; background: #e8efeb; }
+.certificate-details { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin: 22px 0 0; }
+.certificate-details div { min-width: 0; }
+.certificate-details dt { color: var(--muted); font-size: .72rem; font-weight: 800; letter-spacing: .06em; text-transform: uppercase; }
+.certificate-details dd { overflow-wrap: anywhere; margin: 5px 0 0; font-size: .9rem; font-weight: 650; }
+.certificate-message { margin: 18px 0 0; color: var(--muted); font-size: .9rem; }
+.certificate-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 18px; }
+.certificate-actions form { margin: 0; }
+.certificate-actions small { flex-basis: 100%; }
 .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
 table { width: 100%; border-collapse: collapse; font-size: .9rem; }
 th, td { padding: 14px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
@@ -84,8 +100,9 @@ footer { padding: 28px; color: var(--muted); text-align: center; font-size: .82r
   .site-header { align-items: flex-start; flex-direction: column; padding-top: 16px; padding-bottom: 16px; }
   nav { flex-wrap: wrap; gap: 14px; }
   .container { margin-top: 24px; }
-  .grid.two, .stats { grid-template-columns: 1fr; }
+  .grid.two, .stats, .certificate-details { grid-template-columns: 1fr; }
   .title-row { align-items: flex-start; flex-direction: column; }
   .endpoint-card { align-items: flex-start; flex-direction: column; }
+  .certificate-heading { flex-direction: column; }
   .login-card { margin-top: 4vh; padding: 24px; }
 }

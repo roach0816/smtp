@@ -19,6 +19,13 @@ rules:
       - {{ .Values.global.smtpAdmin.authSecret | quote }}
       - {{ .Values.global.smtpAdmin.tlsSecret | quote }}
     verbs: ["get", "update"]
+  # Removing the UI-managed Certificate also removes its TLS Secret so the app
+  # can return to its local self-signed fallback after restart.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames:
+      - {{ .Values.global.smtpAdmin.tlsSecret | quote }}
+    verbs: ["delete"]
   # Deleting the StatefulSet's only pod is the smallest reliable way to reload
   # environment variables after the wizard changes its Secret.
   - apiGroups: [""]
@@ -31,6 +38,23 @@ rules:
     resourceNames:
       - {{ .Values.global.smtpAdmin.smtpService | quote }}
     verbs: ["get"]
+  # Creating cannot be restricted by resourceNames. The app itself hard-codes
+  # smtp-relay-admin; all other operations remain restricted to that resource.
+  - apiGroups: ["cert-manager.io"]
+    resources: ["certificates"]
+    verbs: ["create"]
+  - apiGroups: ["cert-manager.io"]
+    resources: ["certificates"]
+    resourceNames:
+      - "smtp-relay-admin"
+    verbs: ["get", "update", "delete"]
+  # Reproduce the supported `cmctl renew` status update for this one
+  # cert-manager resource only.
+  - apiGroups: ["cert-manager.io"]
+    resources: ["certificates/status"]
+    resourceNames:
+      - "smtp-relay-admin"
+    verbs: ["get", "update"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

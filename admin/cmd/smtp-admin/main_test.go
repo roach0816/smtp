@@ -43,6 +43,23 @@ func TestValidateConfig(t *testing.T) {
 	}
 }
 
+func TestValidateCertificateConfig(t *testing.T) {
+	valid := certificateConfig{DNSName: "smtp2.roach3s.com", IssuerName: "letsencrypt-production", IssuerKind: "ClusterIssuer"}
+	if err := validateCertificateConfig(valid); err != nil {
+		t.Fatalf("valid certificate configuration was rejected: %v", err)
+	}
+	invalid := valid
+	invalid.DNSName = "not-a-domain"
+	if err := validateCertificateConfig(invalid); err == nil {
+		t.Fatal("invalid certificate DNS name was accepted")
+	}
+	invalid = valid
+	invalid.IssuerName = "Uppercase-Name"
+	if err := validateCertificateConfig(invalid); err == nil {
+		t.Fatal("invalid Kubernetes issuer name was accepted")
+	}
+}
+
 func TestSecretDataPreservesPassword(t *testing.T) {
 	config := defaultConfig()
 	config.RelayUsername = "new-user"
@@ -125,7 +142,7 @@ func TestCountProcessedMessages(t *testing.T) {
 
 func TestTemplatesRender(t *testing.T) {
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.5.0-test" },
+		"appVersion":    func() string { return "0.6.0-test" },
 		"formatTime":    func(int64) string { return "now" },
 		"formatBytes":   formatBytes,
 		"recipientList": func([]queueRecipient) string { return "recipient@example.com" },
@@ -135,7 +152,7 @@ func TestTemplatesRender(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"setup", "login", "config", "queue", "restarting", "error"} {
+	for _, name := range []string{"setup", "login", "config", "certificate", "queue", "restarting", "error"} {
 		var output bytes.Buffer
 		if err := templates.ExecuteTemplate(&output, name, pageData{Title: name, Config: defaultConfig()}); err != nil {
 			t.Fatalf("render %s: %v", name, err)
@@ -238,6 +255,95 @@ func TestGetServiceEndpoint(t *testing.T) {
 	}
 }
 
+func TestRenewCertificateMatchesCmctlStatusUpdate(t *testing.T) {
+	var renewed map[string]any
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		respond := func(status int, value any) (*http.Response, error) {
+			var body bytes.Buffer
+			if value != nil {
+				_ = json.NewEncoder(&body).Encode(value)
+			}
+			return &http.Response{StatusCode: status, Status: http.StatusText(status), Header: make(http.Header), Body: io.NopCloser(&body)}, nil
+		}
+		if r.URL.Path == "/apis/cert-manager.io/v1/namespaces/smtp/certificates/smtp-relay-admin" && r.Method == http.MethodGet {
+			return respond(http.StatusOK, map[string]any{
+				"apiVersion": "cert-manager.io/v1",
+				"kind":       "Certificate",
+				"metadata":   map[string]any{"name": "smtp-relay-admin", "namespace": "smtp", "generation": 3},
+				"spec":       map[string]any{"secretName": "smtp-admin-tls"},
+				"status": map[string]any{
+					"revision":   7,
+					"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
+				},
+			})
+		}
+		if r.URL.Path == "/apis/cert-manager.io/v1/namespaces/smtp/certificates/smtp-relay-admin/status" && r.Method == http.MethodPut {
+			if err := json.NewDecoder(r.Body).Decode(&renewed); err != nil {
+				return respond(http.StatusBadRequest, nil)
+			}
+			return respond(http.StatusOK, renewed)
+		}
+		return respond(http.StatusNotFound, nil)
+	})}
+	kube := &kubeClient{baseURL: "https://kubernetes.test", namespace: "smtp", token: "test-token", client: client}
+	now := time.Date(2026, time.July, 21, 16, 0, 0, 0, time.UTC)
+	if err := kube.renewCertificate(context.Background(), "smtp-relay-admin", now); err != nil {
+		t.Fatal(err)
+	}
+	status := renewed["status"].(map[string]any)
+	if status["revision"].(float64) != 7 {
+		t.Fatal("renewal discarded an unknown cert-manager status field")
+	}
+	conditions := status["conditions"].([]any)
+	if len(conditions) != 2 {
+		t.Fatalf("conditions = %d, want 2", len(conditions))
+	}
+	issuing := conditions[1].(map[string]any)
+	if issuing["type"] != "Issuing" || issuing["status"] != "True" || issuing["reason"] != "ManuallyTriggered" {
+		t.Fatalf("unexpected Issuing condition: %#v", issuing)
+	}
+	if issuing["observedGeneration"].(float64) != 3 {
+		t.Fatalf("observedGeneration = %#v", issuing["observedGeneration"])
+	}
+}
+
+func TestUpsertCertificateCreatesWebConfiguration(t *testing.T) {
+	var created certificateResource
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		respond := func(status int, value any) (*http.Response, error) {
+			var body bytes.Buffer
+			if value != nil {
+				_ = json.NewEncoder(&body).Encode(value)
+			}
+			return &http.Response{StatusCode: status, Status: http.StatusText(status), Header: make(http.Header), Body: io.NopCloser(&body)}, nil
+		}
+		if r.URL.Path != "/apis/cert-manager.io/v1/namespaces/smtp/certificates" && r.URL.Path != "/apis/cert-manager.io/v1/namespaces/smtp/certificates/smtp-relay-admin" {
+			return respond(http.StatusNotFound, nil)
+		}
+		if r.Method == http.MethodGet {
+			return respond(http.StatusNotFound, nil)
+		}
+		if r.Method == http.MethodPost {
+			if err := json.NewDecoder(r.Body).Decode(&created); err != nil {
+				return respond(http.StatusBadRequest, nil)
+			}
+			return respond(http.StatusCreated, created)
+		}
+		return respond(http.StatusMethodNotAllowed, nil)
+	})}
+	kube := &kubeClient{baseURL: "https://kubernetes.test", namespace: "smtp", token: "test-token", client: client}
+	config := certificateConfig{DNSName: "smtp2.roach3s.com", IssuerName: "letsencrypt-production", IssuerKind: "ClusterIssuer"}
+	if err := kube.upsertCertificate(context.Background(), certificateName, "smtp-admin-tls", config); err != nil {
+		t.Fatal(err)
+	}
+	if created.Spec.SecretName != "smtp-admin-tls" || created.Spec.DNSNames[0] != "smtp2.roach3s.com" {
+		t.Fatalf("unexpected Certificate spec: %#v", created.Spec)
+	}
+	if created.Spec.IssuerRef.Name != "letsencrypt-production" || created.Spec.IssuerRef.Kind != "ClusterIssuer" {
+		t.Fatalf("unexpected issuer reference: %#v", created.Spec.IssuerRef)
+	}
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (function roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
@@ -250,7 +356,7 @@ func TestWriteUIPreview(t *testing.T) {
 		t.Skip("SMTP_ADMIN_PREVIEW_DIR is not set")
 	}
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.5.0-preview" },
+		"appVersion":    func() string { return "0.6.0-preview" },
 		"formatTime":    func(int64) string { return "2026-07-21 09:45 EDT" },
 		"formatBytes":   formatBytes,
 		"recipientList": func(recipients []queueRecipient) string { return recipients[0].Address },
@@ -269,9 +375,14 @@ func TestWriteUIPreview(t *testing.T) {
 	}{
 		"index.html":  {name: "setup", data: pageData{Title: "First-run setup", CSRF: "preview", Config: defaultConfig()}},
 		"config.html": {name: "config", data: pageData{Title: "Configuration", CSRF: "preview", Config: defaultConfig(), Configured: true, Authenticated: true}},
+		"certificate.html": {name: "certificate", data: pageData{Title: "HTTPS certificate", CSRF: "preview", Authenticated: true,
+			Certificate:       certificateView{State: "Ready", StateClass: "status-ready", Mode: "Managed by cert-manager", DNSNames: "smtp2.roach3s.com", Issuer: "ClusterIssuer letsencrypt-production", Expires: "Oct 18, 2026 at 10:00 AM EDT", RenewalTime: "Sep 18, 2026 at 10:00 AM EDT", Managed: true, CanRenew: true, CanRemove: true},
+			CertificateConfig: certificateConfig{DNSName: "smtp2.roach3s.com", IssuerName: "letsencrypt-production", IssuerKind: "ClusterIssuer"},
+		}},
 		"queue.html": {name: "queue", data: pageData{
 			Title: "Mail queue", CSRF: "preview", Authenticated: true, QueueCount: 2, QueueBytes: 14336, Deferred: 1, Processed24h: 27,
 			SMTPHostname: "smtp.roach3s.com", SMTPAddress: "10.10.0.33", SMTPPort: 25,
+			Certificate: certificateView{State: "Ready", StateClass: "status-ready", Mode: "Managed by cert-manager", DNSNames: "smtp2.roach3s.com", Issuer: "ClusterIssuer letsencrypt-production", Expires: "Oct 18, 2026 at 10:00 AM EDT", RenewalTime: "Sep 18, 2026 at 10:00 AM EDT", Managed: true, CanRenew: true, CanRemove: true},
 			Queue: []queueMessage{
 				{QueueName: "active", QueueID: "A31F42C900", ArrivalTime: time.Now().Unix(), MessageSize: 4096, Sender: "alerts@roach3s.com", Recipients: []queueRecipient{{Address: "admin@example.com"}}},
 				{QueueName: "deferred", QueueID: "B84719D122", ArrivalTime: time.Now().Add(-20 * time.Minute).Unix(), MessageSize: 10240, Sender: "system@colinroach.com", Recipients: []queueRecipient{{Address: "recipient@example.net", DelayReason: "Connection timed out while contacting the upstream relay."}}},

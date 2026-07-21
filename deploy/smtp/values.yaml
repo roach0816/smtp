@@ -2,25 +2,14 @@ global:
   smtpAdmin:
     image:
       repository: ghcr.io/roach0816/smtp-admin
-      tag: "0.5.0"
+      tag: "0.6.0"
       pullPolicy: IfNotPresent
     listenAddress: ":8443"
     httpListenAddress: ":8080"
-    publicHostname: smtp.roach3s.com
     configSecret: smtp-runtime-config
     authSecret: smtp-admin-auth
     tlsSecret: smtp-admin-tls
     smtpService: smtp-relay
-    # When enabled, cert-manager writes and renews the keypair in tlsSecret.
-    # The referenced Issuer or ClusterIssuer must already exist and use a
-    # DNS-01 solver for this LAN-only service.
-    certificate:
-      enabled: false
-      dnsName: smtp.roach3s.com
-      issuerRef:
-        name: ""
-        kind: ClusterIssuer
-        group: cert-manager.io
     resources:
       requests:
         cpu: 10m
@@ -41,7 +30,9 @@ adminService:
     - 172.16.0.0/12
     - 192.168.0.0/16
   labels: {}
-  annotations: {}
+  annotations:
+    metallb.io/allow-shared-ip: smtp-relay
+    metallb.io/loadBalancerIPs: "10.10.0.33"
 
 mail:
   fullnameOverride: smtp-relay
@@ -117,6 +108,9 @@ mail:
   service:
     type: LoadBalancer
     port: 25
+    annotations:
+      metallb.io/allow-shared-ip: smtp-relay
+      metallb.io/loadBalancerIPs: "10.10.0.33"
     spec:
       loadBalancerSourceRanges:
         - 10.0.0.0/8
@@ -202,10 +196,6 @@ mail:
           value: {{ .Values.global.smtpAdmin.listenAddress | quote }}
         - name: HTTP_LISTEN_ADDRESS
           value: {{ .Values.global.smtpAdmin.httpListenAddress | quote }}
-        - name: ADMIN_HOSTNAME
-          value: {{ .Values.global.smtpAdmin.publicHostname | quote }}
-        - name: TLS_MANAGED_EXTERNALLY
-          value: {{ .Values.global.smtpAdmin.certificate.enabled | quote }}
         - name: TLS_CERT_FILE
           value: /var/run/smtp-admin-tls/tls.crt
         - name: TLS_KEY_FILE

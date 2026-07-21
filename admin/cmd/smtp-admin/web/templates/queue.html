@@ -15,6 +15,7 @@
   {{if .QueueError}}<div class="alert warning" role="status">{{.QueueError}}</div>{{end}}
   {{if .StatsError}}<div class="alert warning" role="status">Processed-message statistics are unavailable: {{.StatsError}}</div>{{end}}
   {{if .EndpointError}}<div class="alert warning" role="status">SMTP endpoint information is unavailable: {{.EndpointError}}</div>{{end}}
+  {{if .CertificateError}}<div class="alert warning" role="status">Certificate status is unavailable: {{.CertificateError}}</div>{{end}}
 
   <div class="stats">
     <article><strong>{{.QueueCount}}</strong><span>Messages</span></article>
@@ -37,6 +38,44 @@
     </div>
   </div>
   {{end}}
+
+  <div class="certificate-card">
+    <div class="certificate-heading">
+      <div>
+        <p class="eyebrow">HTTPS</p>
+        <h2>HTTPS certificate</h2>
+        <p class="muted">Status for the certificate served by the local admin interface.</p>
+      </div>
+      <span class="certificate-status {{.Certificate.StateClass}}">{{.Certificate.State}}</span>
+    </div>
+    <dl class="certificate-details">
+      <div><dt>Management</dt><dd>{{.Certificate.Mode}}</dd></div>
+      <div><dt>DNS names</dt><dd>{{if .Certificate.DNSNames}}{{.Certificate.DNSNames}}{{else}}Pending{{end}}</dd></div>
+      <div><dt>Issuer</dt><dd>{{if .Certificate.Issuer}}{{.Certificate.Issuer}}{{else}}Pending{{end}}</dd></div>
+      <div><dt>Expires</dt><dd>{{if .Certificate.Expires}}{{.Certificate.Expires}}{{else}}Pending{{end}}</dd></div>
+      {{if .Certificate.Managed}}<div><dt>Scheduled renewal</dt><dd>{{.Certificate.RenewalTime}}</dd></div>{{end}}
+      {{if .Certificate.Reason}}<div><dt>Reason</dt><dd>{{.Certificate.Reason}}</dd></div>{{end}}
+    </dl>
+    {{if .Certificate.Message}}<p class="certificate-message">{{.Certificate.Message}}</p>{{end}}
+    <div class="certificate-actions">
+      {{if .Certificate.CanRenew}}
+      <form method="post" action="/certificate/renew">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <button class="needs-confirm" data-confirm="Request immediate re-issuance from cert-manager?" type="submit">Renew now</button>
+      </form>
+      {{end}}
+      {{if .Certificate.CanRemove}}
+      <form method="post" action="/certificate/remove">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <button class="danger needs-confirm" data-confirm="Remove the issued certificate and restart with a browser-untrusted self-signed certificate?" type="submit">Remove certificate</button>
+      </form>
+      {{end}}
+      {{if .Certificate.Managed}}
+      <small>Renewal and removal are handled directly through cert-manager. No Git or Helm value change is required.</small>
+      {{end}}
+      <a class="button" href="/certificate">Configure certificate</a>
+    </div>
+  </div>
 
   {{if .Queue}}
   <div class="table-wrap">

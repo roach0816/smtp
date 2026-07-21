@@ -2,12 +2,13 @@
 
 This repository deploys a Postfix-to-Amazon-SES relay through Rancher
 Continuous Delivery (Fleet), together with a small local administration UI.
-The current application release is **0.5.0**.
+The current application release is **0.6.0**.
 The UI provides:
 
 1. A first-run configuration wizard and ongoing configuration editor.
 2. Postfix queue visibility and controls to flush, hold, release, requeue, or
    delete individual messages.
+3. cert-manager certificate configuration, status, renewal, and removal.
 
 No SMTP configuration, SES credential, or administrator password is committed
 to Git. The wizard stores runtime values in Kubernetes Secrets inside the
@@ -33,7 +34,7 @@ external identity provider, analytics, or telemetry.
 - Admin Service: `LoadBalancer`, HTTP/TCP 80 redirecting to HTTPS/TCP 443
 - Queue: 1 Gi persistent volume
 - Postfix image: `boky/postfix:5.1.0`, including native ARM64 support
-- Admin image: `ghcr.io/roach0816/smtp-admin:0.5.0`
+- Admin image: `ghcr.io/roach0816/smtp-admin:0.6.0`
 
 The pinned upstream Postfix chart is vendored at
 `deploy/smtp/charts/mail-5.1.0.tgz`. Rancher Fleet requires local Helm-chart
@@ -75,7 +76,7 @@ Pushing the `admin/` directory to `main` starts
 ARM64/AMD64 image to:
 
 ```text
-ghcr.io/roach0816/smtp-admin:0.5.0
+ghcr.io/roach0816/smtp-admin:0.6.0
 ```
 
 Before deploying, confirm the workflow completed and make the GHCR package
@@ -108,7 +109,8 @@ labels to both Services in the chart values/templates.
 SMTP and the admin interface can share a hostname and fixed MetalLB address
 because they use different ports and select the same pod. Choose an unused IP
 from the configured MetalLB pool, reserve it outside DHCP, and apply matching
-annotations to both Services:
+annotations to both Services. This deployment preserves the existing SMTP VIP,
+`10.10.0.33`, for both Services:
 
 ```yaml
 adminService:
@@ -123,36 +125,32 @@ mail:
       metallb.io/loadBalancerIPs: "10.10.0.33"
 ```
 
-The resulting endpoints are `smtp.roach3s.com:25` for SMTP and
-`https://smtp.roach3s.com/` for administration.
+The temporary deployment endpoints are `smtp2.roach3s.com:25` for SMTP and
+`https://smtp2.roach3s.com/` for administration.
 
 ### Optional: Let's Encrypt through cert-manager
 
-For a LAN-only service, use an existing ACME Issuer or ClusterIssuer configured
-with a DNS-01 solver. Find its name with:
+No Certificate settings are stored in `values.yaml`. After the first-run
+wizard, sign in and open **Certificate**. Enter:
 
-```sh
-kubectl get clusterissuer
-```
+- The DNS name to secure, such as `smtp2.roach3s.com`.
+- Whether the existing cert-manager authority is an `Issuer` or
+  `ClusterIssuer`.
+- Its Kubernetes resource name, such as `letsencrypt-production`.
 
-Then enable the Certificate resource in `deploy/smtp/values.yaml`:
+Choose **Request or update certificate**. The UI creates the namespaced
+`smtp-relay-admin` Certificate resource, cert-manager writes the keypair to
+`smtp-admin-tls`, and the HTTPS process picks up the issued and subsequently
+renewed keypairs without another deployment or pod restart.
 
-```yaml
-global:
-  smtpAdmin:
-    certificate:
-      enabled: true
-      dnsName: smtp.roach3s.com
-      issuerRef:
-        name: letsencrypt-production
-        kind: ClusterIssuer
-        group: cert-manager.io
-```
+For this LAN-only service, the selected Issuer must already use a DNS-01 ACME
+solver. Provider credentials remain in cert-manager's Kubernetes Secrets and
+are neither shown in the SMTP interface nor committed to this repository.
 
-Replace `letsencrypt-production` with the actual issuer name. cert-manager
-writes and renews `smtp-admin-tls`; the admin process reads renewed projected
-keypairs without a pod restart. ACME provider credentials remain in the
-issuer's Kubernetes Secrets and are not stored in this repository.
+The Certificate and Queue pages show readiness, issuer, DNS names, expiration,
+and scheduled renewal time. **Renew now** uses the same status-subresource
+operation as `cmctl renew`. **Remove certificate** deletes both the UI-managed
+Certificate and its issued Secret, then restarts with the self-signed fallback.
 
 ## 4. Add the repository to Rancher Continuous Delivery
 
@@ -179,13 +177,13 @@ configuration and restarts the pod.
 Open the interface through any eligible K3s node:
 
 ```text
-https://smtp.roach3s.com/
+https://smtp2.roach3s.com/
 ```
 
 Until internal DNS is configured, use `https://<admin-load-balancer-ip>/`.
-HTTP requests are redirected to HTTPS. When cert-manager integration is
-disabled, the UI generates and persists a self-signed certificate and the
-browser displays a trust warning. The connection is still encrypted.
+HTTP requests are redirected to HTTPS. Until a certificate is requested from
+the Certificate page, the UI generates and persists a self-signed certificate
+and the browser displays a trust warning. The connection is still encrypted.
 
 The wizard requests:
 
@@ -222,8 +220,9 @@ swaks --server '<one-k3s-node-ip>' --port 25 \
 ```
 
 Confirm successful SES delivery in the Postfix log and in the Queue page.
-Then point `smtp.roach3s.com` at one or more K3s node addresses. Keep the old
-Docker relay available until the DNS TTL expires and clients are verified.
+Then point `smtp2.roach3s.com` at the shared MetalLB VIP and verify clients
+before moving the production `smtp.roach3s.com` record. Keep the old Docker
+relay available until the DNS TTL expires and clients are verified.
 
 ## Security boundaries
 
@@ -265,18 +264,22 @@ the root value. Run this before committing a release:
 ```
 
 The image workflow runs the same check and refuses to publish mismatched or
-malformed versions. Release `0.5.0` is a MINOR increment from `0.4.0` because it
-adds live SMTP endpoint discovery, standard HTTP/HTTPS ports, HTTP-to-HTTPS
-redirection, optional cert-manager TLS, and the recommended internal DNS
-mapping without an incompatible configuration change.
+malformed versions. Release `0.6.0` is a MINOR increment from `0.5.0`. It
+includes the shared MetalLB VIP correction and adds web-managed certificate
+configuration, status, and lifecycle controls without changing existing SMTP
+configuration compatibility.
 
 ## Operations
 
 The Queue page refreshes on request, supports message-level management, shows
 the number of unique messages successfully relayed in the preceding 24 hours,
-and displays the live SMTP LoadBalancer address alongside the configured DNS
-hostname. A small rotating Postfix delivery log is kept on the existing queue
-volume, so the statistic needs no database or additional metrics container.
+displays the live SMTP LoadBalancer address alongside the configured DNS
+hostname, and reports the HTTPS certificate lifecycle. SMTP and certificate
+application settings are managed in the web interface; only deployment
+plumbing such as images, ports, storage, and the MetalLB VIP remains in Git.
+A small rotating
+Postfix delivery log is kept on the existing queue volume, so the statistic
+needs no database or additional metrics container.
 Equivalent CLI operations remain available:
 
 ```sh

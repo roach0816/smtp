@@ -45,6 +45,7 @@ const (
 	sessionLifetime    = 8 * time.Hour
 	commandTimeout     = 15 * time.Second
 	mailLogPath        = "/var/log/smtp-admin/mail.log"
+	certificateName    = "smtp-relay-admin"
 )
 
 // version is replaced at build time from the repository's VERSION file.
@@ -56,6 +57,7 @@ var (
 	timezonePattern = regexp.MustCompile(`^[A-Za-z0-9_+./-]{1,80}$`)
 	restrictPattern = regexp.MustCompile(`^[A-Za-z0-9_, ]{1,500}$`)
 	queueIDPattern  = regexp.MustCompile(`^[A-Za-z0-9]{5,64}$`)
+	resourcePattern = regexp.MustCompile(`^[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?$`)
 	sentLogPattern  = regexp.MustCompile(`(?i)\bpostfix/(?:smtp|lmtp)\[[0-9]+\]:\s+([a-z0-9]{5,64}):.*\bstatus=sent\b`)
 )
 
@@ -89,26 +91,50 @@ type smtpConfig struct {
 }
 
 type pageData struct {
-	Title         string
-	CSRF          string
-	Error         string
-	Notice        string
-	Config        smtpConfig
-	Configured    bool
-	Queue         []queueMessage
-	QueueError    string
-	QueueCount    int
-	QueueBytes    int64
-	Deferred      int
-	Processed24h  int
-	StatsError    string
-	SMTPHostname  string
-	SMTPAddress   string
-	SMTPPort      int
-	EndpointError string
-	AdminPort     string
-	ShowSecrets   bool
-	Authenticated bool
+	Title             string
+	CSRF              string
+	Error             string
+	Notice            string
+	Config            smtpConfig
+	Configured        bool
+	Queue             []queueMessage
+	QueueError        string
+	QueueCount        int
+	QueueBytes        int64
+	Deferred          int
+	Processed24h      int
+	StatsError        string
+	SMTPHostname      string
+	SMTPAddress       string
+	SMTPPort          int
+	EndpointError     string
+	Certificate       certificateView
+	CertificateError  string
+	CertificateConfig certificateConfig
+	AdminPort         string
+	ShowSecrets       bool
+	Authenticated     bool
+}
+
+type certificateConfig struct {
+	DNSName    string
+	IssuerName string
+	IssuerKind string
+}
+
+type certificateView struct {
+	State       string
+	StateClass  string
+	Mode        string
+	DNSNames    string
+	Issuer      string
+	Expires     string
+	RenewalTime string
+	Reason      string
+	Message     string
+	Managed     bool
+	CanRenew    bool
+	CanRemove   bool
 }
 
 type queueMessage struct {
@@ -200,6 +226,10 @@ func main() {
 	mux.HandleFunc("GET /queue", a.requireAuth(a.queueGet))
 	mux.HandleFunc("POST /queue/flush", a.requireAuth(a.queueFlush))
 	mux.HandleFunc("POST /queue/action", a.requireAuth(a.queueAction))
+	mux.HandleFunc("POST /certificate/renew", a.requireAuth(a.certificateRenew))
+	mux.HandleFunc("POST /certificate/remove", a.requireAuth(a.certificateRemove))
+	mux.HandleFunc("GET /certificate", a.requireAuth(a.certificateGet))
+	mux.HandleFunc("POST /certificate", a.requireAuth(a.certificatePost))
 
 	server := &http.Server{
 		Addr:              envOr("LISTEN_ADDRESS", ":8443"),
@@ -211,31 +241,21 @@ func main() {
 		MaxHeaderBytes:    16 << 10,
 	}
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
-	if envBool("TLS_MANAGED_EXTERNALLY") {
-		certificateFile := envOr("TLS_CERT_FILE", "/var/run/smtp-admin-tls/tls.crt")
-		privateKeyFile := envOr("TLS_KEY_FILE", "/var/run/smtp-admin-tls/tls.key")
-		waitContext, cancelWait := context.WithTimeout(context.Background(), 2*time.Minute)
-		if err := waitForTLSCertificate(waitContext, certificateFile, privateKeyFile); err != nil {
-			cancelWait()
-			logger.Fatalf("wait for cert-manager certificate: %v", err)
-		}
-		cancelWait()
-		// Kubernetes updates projected Secret volumes atomically. Loading the
-		// keypair for each new TLS connection makes cert-manager renewals visible
-		// without restarting the pod.
-		tlsConfig.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-			certificate, err := tls.LoadX509KeyPair(certificateFile, privateKeyFile)
-			if err != nil {
-				return nil, err
-			}
+	fallbackCertificate, err := a.ensureTLSCertificate(context.Background())
+	if err != nil {
+		logger.Fatalf("initialize HTTPS certificate: %v", err)
+	}
+	certificateFile := envOr("TLS_CERT_FILE", "/var/run/smtp-admin-tls/tls.crt")
+	privateKeyFile := envOr("TLS_KEY_FILE", "/var/run/smtp-admin-tls/tls.key")
+	// Kubernetes updates projected Secret volumes atomically. Loading the
+	// keypair on each new TLS connection makes certificates created or renewed
+	// from the web interface visible without changing deployment values.
+	tlsConfig.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+		certificate, loadErr := tls.LoadX509KeyPair(certificateFile, privateKeyFile)
+		if loadErr == nil {
 			return &certificate, nil
 		}
-	} else {
-		certificate, err := a.ensureTLSCertificate(context.Background())
-		if err != nil {
-			logger.Fatalf("initialize HTTPS certificate: %v", err)
-		}
-		tlsConfig.Certificates = []tls.Certificate{certificate}
+		return &fallbackCertificate, nil
 	}
 	server.TLSConfig = tlsConfig
 
@@ -250,7 +270,7 @@ func main() {
 	if redirectAddress := os.Getenv("HTTP_LISTEN_ADDRESS"); redirectAddress != "" {
 		redirectServer = &http.Server{
 			Addr:              redirectAddress,
-			Handler:           httpsRedirectHandler(os.Getenv("ADMIN_HOSTNAME")),
+			Handler:           httpsRedirectHandler(""),
 			ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout:       10 * time.Second,
 			WriteTimeout:      10 * time.Second,
@@ -535,16 +555,19 @@ func (a *app) queueGet(w http.ResponseWriter, r *http.Request) {
 	processed, statsErr := countProcessedMessages(time.Now(), mailLogPath, mailLogPath+".1")
 	smtpAddress, smtpPort, endpointErr := a.kube.getServiceEndpoint(r.Context(), a.smtpService)
 	configSecret, _, configErr := a.kube.getSecret(r.Context(), a.configSecret)
+	certificate, certificateErr := a.certificateStatus(r.Context())
 	data := pageData{
-		Title:         "Mail queue",
-		CSRF:          session.CSRF,
-		Authenticated: true,
-		Notice:        r.URL.Query().Get("notice"),
-		Queue:         messages,
-		QueueCount:    len(messages),
-		Processed24h:  processed,
-		SMTPAddress:   smtpAddress,
-		SMTPPort:      smtpPort,
+		Title:            "Mail queue",
+		CSRF:             session.CSRF,
+		Authenticated:    true,
+		Notice:           r.URL.Query().Get("notice"),
+		Queue:            messages,
+		QueueCount:       len(messages),
+		Processed24h:     processed,
+		SMTPAddress:      smtpAddress,
+		SMTPPort:         smtpPort,
+		Certificate:      certificate,
+		CertificateError: errorString(certificateErr),
 	}
 	if err != nil {
 		data.QueueError = err.Error()
@@ -614,6 +637,128 @@ func (a *app) queueAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	redirectNotice(w, r, "/queue", strings.ToUpper(action[:1])+action[1:]+" completed for "+id+".")
+}
+
+func (a *app) certificateGet(w http.ResponseWriter, r *http.Request) {
+	session, _ := a.sessions.fromRequest(r)
+	view, statusErr := a.certificateStatus(r.Context())
+	config := certificateConfig{IssuerKind: "ClusterIssuer"}
+	resource, resourceErr := a.kube.getCertificate(r.Context(), certificateName)
+	if resourceErr == nil {
+		if len(resource.Spec.DNSNames) > 0 {
+			config.DNSName = resource.Spec.DNSNames[0]
+		}
+		config.IssuerName = resource.Spec.IssuerRef.Name
+		config.IssuerKind = resource.Spec.IssuerRef.Kind
+	} else if !errors.Is(resourceErr, errNotFound) && statusErr == nil {
+		statusErr = resourceErr
+	}
+	if config.DNSName == "" {
+		if secret, _, err := a.kube.getSecret(r.Context(), a.configSecret); err == nil {
+			config.DNSName = configFromSecret(secret).Hostname
+		}
+	}
+	a.render(w, "certificate", pageData{
+		Title:             "HTTPS certificate",
+		CSRF:              session.CSRF,
+		Notice:            r.URL.Query().Get("notice"),
+		Certificate:       view,
+		CertificateError:  errorString(statusErr),
+		CertificateConfig: config,
+		Authenticated:     true,
+	}, http.StatusOK)
+}
+
+func (a *app) certificatePost(w http.ResponseWriter, r *http.Request) {
+	session, _ := a.sessions.fromRequest(r)
+	if err := parseLimitedForm(w, r); err != nil {
+		return
+	}
+	if !validCSRF(r, session) {
+		http.Error(w, "invalid request token", http.StatusForbidden)
+		return
+	}
+	config := certificateConfig{
+		DNSName:    strings.ToLower(strings.TrimSpace(r.FormValue("dns_name"))),
+		IssuerName: strings.TrimSpace(r.FormValue("issuer_name")),
+		IssuerKind: r.FormValue("issuer_kind"),
+	}
+	if err := validateCertificateConfig(config); err != nil {
+		a.renderCertificateForm(w, r, session, config, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := a.kube.upsertCertificate(r.Context(), certificateName, a.tlsSecret, config); err != nil {
+		a.renderCertificateForm(w, r, session, config, "Could not save certificate configuration: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	redirectNotice(w, r, "/certificate", "Certificate configuration saved. cert-manager will issue or update it shortly.")
+}
+
+func (a *app) renderCertificateForm(w http.ResponseWriter, r *http.Request, userSession session, config certificateConfig, message string, status int) {
+	view, statusErr := a.certificateStatus(r.Context())
+	a.render(w, "certificate", pageData{
+		Title:             "HTTPS certificate",
+		CSRF:              userSession.CSRF,
+		Error:             message,
+		Certificate:       view,
+		CertificateError:  errorString(statusErr),
+		CertificateConfig: config,
+		Authenticated:     true,
+	}, status)
+}
+
+func validateCertificateConfig(config certificateConfig) error {
+	if !domainPattern.MatchString(config.DNSName) {
+		return errors.New("certificate DNS name must be a fully qualified domain name")
+	}
+	if len(config.IssuerName) > 253 || !resourcePattern.MatchString(config.IssuerName) {
+		return errors.New("issuer name must be a valid lowercase Kubernetes resource name")
+	}
+	if config.IssuerKind != "ClusterIssuer" && config.IssuerKind != "Issuer" {
+		return errors.New("issuer type must be ClusterIssuer or Issuer")
+	}
+	return nil
+}
+
+func (a *app) certificateRenew(w http.ResponseWriter, r *http.Request) {
+	session, _ := a.sessions.fromRequest(r)
+	if err := parseLimitedForm(w, r); err != nil {
+		return
+	}
+	if !validCSRF(r, session) {
+		http.Error(w, "invalid request token", http.StatusForbidden)
+		return
+	}
+	if err := a.kube.renewCertificate(r.Context(), certificateName, time.Now()); err != nil {
+		if errors.Is(err, errNotFound) {
+			http.Error(w, "cert-manager Certificate is not enabled for this deployment", http.StatusConflict)
+			return
+		}
+		http.Error(w, "certificate renewal failed: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	redirectNotice(w, r, "/certificate", "Certificate renewal requested. cert-manager will update the status shortly.")
+}
+
+func (a *app) certificateRemove(w http.ResponseWriter, r *http.Request) {
+	session, _ := a.sessions.fromRequest(r)
+	if err := parseLimitedForm(w, r); err != nil {
+		return
+	}
+	if !validCSRF(r, session) {
+		http.Error(w, "invalid request token", http.StatusForbidden)
+		return
+	}
+	if err := a.kube.deleteCertificate(r.Context(), certificateName); err != nil && !errors.Is(err, errNotFound) {
+		http.Error(w, "could not remove cert-manager Certificate: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if err := a.kube.deleteSecret(r.Context(), a.tlsSecret); err != nil && !errors.Is(err, errNotFound) {
+		http.Error(w, "could not remove certificate Secret: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	a.render(w, "restarting", pageData{Title: "Certificate removed", Notice: "The issued certificate was removed. The admin interface is restarting with its local self-signed certificate."}, http.StatusOK)
+	a.restartPodSoon()
 }
 
 func (a *app) requireAuth(next http.HandlerFunc) http.HandlerFunc {
@@ -712,6 +857,117 @@ func (a *app) ensureTLSCertificate(ctx context.Context) (tls.Certificate, error)
 		return tls.Certificate{}, err
 	}
 	return tls.X509KeyPair(certificatePEM, privateKeyPEM)
+}
+
+func (a *app) certificateStatus(ctx context.Context) (certificateView, error) {
+	resource, err := a.kube.getCertificate(ctx, certificateName)
+	if err == nil {
+		view := certificateView{
+			State:       "Pending",
+			StateClass:  "status-warning",
+			Mode:        "Managed by cert-manager",
+			DNSNames:    strings.Join(resource.Spec.DNSNames, ", "),
+			Issuer:      strings.TrimSpace(resource.Spec.IssuerRef.Kind + " " + resource.Spec.IssuerRef.Name),
+			Expires:     formatCertificateTime(resource.Status.NotAfter),
+			RenewalTime: formatCertificateTime(resource.Status.RenewalTime),
+			Managed:     true,
+			CanRenew:    true,
+			CanRemove:   true,
+		}
+		var selected *certificateCondition
+		for index := range resource.Status.Conditions {
+			condition := &resource.Status.Conditions[index]
+			if condition.Type == "Issuing" && condition.Status == "True" {
+				view.State = "Issuing"
+				view.StateClass = "status-warning"
+				selected = condition
+				break
+			}
+			if condition.Type == "Ready" {
+				selected = condition
+				if condition.Status == "True" {
+					view.State = "Ready"
+					view.StateClass = "status-ready"
+				} else {
+					view.State = "Not ready"
+					view.StateClass = "status-error"
+				}
+			}
+		}
+		if selected != nil {
+			view.Reason = selected.Reason
+			view.Message = selected.Message
+		}
+		return view, nil
+	}
+	if !errors.Is(err, errNotFound) {
+		return certificateView{State: "Unavailable", StateClass: "status-error", Mode: "Unknown"}, err
+	}
+
+	view := certificateView{State: "Not configured", StateClass: "status-neutral", Mode: "Local certificate"}
+	secret, _, secretErr := a.kube.getSecret(ctx, a.tlsSecret)
+	if errors.Is(secretErr, errNotFound) {
+		return view, nil
+	}
+	if secretErr != nil {
+		return view, secretErr
+	}
+	certificate, parseErr := parsePEMCertificate(secret["tls.crt"])
+	if parseErr != nil {
+		view.State = "Invalid"
+		view.StateClass = "status-error"
+		return view, parseErr
+	}
+	selfSigned := certificate.Subject.String() == certificate.Issuer.String() && certificate.CheckSignatureFrom(certificate) == nil
+	view.State = "Installed"
+	view.StateClass = "status-ready"
+	view.DNSNames = strings.Join(certificate.DNSNames, ", ")
+	view.Issuer = certificate.Issuer.CommonName
+	if view.Issuer == "" {
+		view.Issuer = certificate.Issuer.String()
+	}
+	view.Expires = certificate.NotAfter.Local().Format("Jan 2, 2006 at 3:04 PM MST")
+	if selfSigned {
+		view.State = "Self-signed"
+		view.StateClass = "status-warning"
+		view.Mode = "Local fallback"
+		view.Message = "Enable cert-manager integration in Git to replace this browser-untrusted certificate."
+	} else {
+		view.Mode = "Unmanaged issued certificate"
+		view.CanRemove = true
+		view.Message = "This issued certificate is not currently managed by cert-manager and can be replaced from the Certificate page."
+	}
+	return view, nil
+}
+
+func parsePEMCertificate(value []byte) (*x509.Certificate, error) {
+	block, _ := pem.Decode(value)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return nil, errors.New("TLS Secret does not contain a PEM certificate")
+	}
+	certificate, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse TLS certificate: %w", err)
+	}
+	return certificate, nil
+}
+
+func formatCertificateTime(value string) string {
+	if value == "" {
+		return "Pending"
+	}
+	parsed, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		return value
+	}
+	return parsed.Local().Format("Jan 2, 2006 at 3:04 PM MST")
+}
+
+func errorString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 func waitForTLSCertificate(ctx context.Context, certificateFile, privateKeyFile string) error {
@@ -1008,12 +1264,6 @@ func envOr(name, fallback string) string {
 	return fallback
 }
 
-func envBool(name string) bool {
-	value := strings.TrimSpace(os.Getenv(name))
-	parsed, err := strconv.ParseBool(value)
-	return err == nil && parsed
-}
-
 // Password hashes use PBKDF2-HMAC-SHA256 with a per-password random salt. The
 // implementation is local to keep the runtime dependency-free.
 func hashPassword(password string) (string, error) {
@@ -1201,6 +1451,43 @@ type resourceMetadata struct {
 	Name            string `json:"name"`
 	Namespace       string `json:"namespace,omitempty"`
 	ResourceVersion string `json:"resourceVersion,omitempty"`
+	Generation      int64  `json:"generation,omitempty"`
+}
+
+type certificateResource struct {
+	APIVersion string            `json:"apiVersion"`
+	Kind       string            `json:"kind"`
+	Metadata   resourceMetadata  `json:"metadata"`
+	Spec       certificateSpec   `json:"spec"`
+	Status     certificateStatus `json:"status"`
+}
+
+type certificateSpec struct {
+	SecretName string               `json:"secretName"`
+	DNSNames   []string             `json:"dnsNames"`
+	IssuerRef  certificateIssuerRef `json:"issuerRef"`
+}
+
+type certificateIssuerRef struct {
+	Name  string `json:"name"`
+	Kind  string `json:"kind"`
+	Group string `json:"group"`
+}
+
+type certificateStatus struct {
+	Conditions  []certificateCondition `json:"conditions"`
+	NotBefore   string                 `json:"notBefore"`
+	NotAfter    string                 `json:"notAfter"`
+	RenewalTime string                 `json:"renewalTime"`
+}
+
+type certificateCondition struct {
+	Type               string `json:"type"`
+	Status             string `json:"status"`
+	Reason             string `json:"reason,omitempty"`
+	Message            string `json:"message,omitempty"`
+	LastTransitionTime string `json:"lastTransitionTime,omitempty"`
+	ObservedGeneration int64  `json:"observedGeneration,omitempty"`
 }
 
 type serviceResource struct {
@@ -1291,6 +1578,120 @@ func (k *kubeClient) upsertSecret(ctx context.Context, name string, data map[str
 	return err
 }
 
+func (k *kubeClient) deleteSecret(ctx context.Context, name string) error {
+	status, err := k.request(ctx, http.MethodDelete, k.secretURL(name), nil, nil)
+	if status == http.StatusNotFound {
+		return errNotFound
+	}
+	return err
+}
+
+func (k *kubeClient) getCertificate(ctx context.Context, name string) (certificateResource, error) {
+	var resource certificateResource
+	status, err := k.request(ctx, http.MethodGet, k.certificateURL(name), nil, &resource)
+	if status == http.StatusNotFound {
+		return certificateResource{}, errNotFound
+	}
+	if err != nil {
+		return certificateResource{}, err
+	}
+	return resource, nil
+}
+
+func (k *kubeClient) upsertCertificate(ctx context.Context, name, secretName string, config certificateConfig) error {
+	existing, err := k.getCertificate(ctx, name)
+	resource := certificateResource{
+		APIVersion: "cert-manager.io/v1",
+		Kind:       "Certificate",
+		Metadata: resourceMetadata{
+			Name:      name,
+			Namespace: k.namespace,
+		},
+		Spec: certificateSpec{
+			SecretName: secretName,
+			DNSNames:   []string{config.DNSName},
+			IssuerRef: certificateIssuerRef{
+				Name:  config.IssuerName,
+				Kind:  config.IssuerKind,
+				Group: "cert-manager.io",
+			},
+		},
+	}
+	if errors.Is(err, errNotFound) {
+		_, err = k.request(ctx, http.MethodPost, k.certificateCollectionURL(), resource, nil)
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	resource.Metadata.ResourceVersion = existing.Metadata.ResourceVersion
+	_, err = k.request(ctx, http.MethodPut, k.certificateURL(name), resource, nil)
+	return err
+}
+
+func (k *kubeClient) deleteCertificate(ctx context.Context, name string) error {
+	status, err := k.request(ctx, http.MethodDelete, k.certificateURL(name), nil, nil)
+	if status == http.StatusNotFound {
+		return errNotFound
+	}
+	return err
+}
+
+// renewCertificate mirrors `cmctl renew`: it adds or replaces the Issuing=True
+// condition on the Certificate status subresource. The unstructured object is
+// preserved so fields added by newer cert-manager versions are not discarded.
+func (k *kubeClient) renewCertificate(ctx context.Context, name string, now time.Time) error {
+	var resource map[string]any
+	statusCode, err := k.request(ctx, http.MethodGet, k.certificateURL(name), nil, &resource)
+	if statusCode == http.StatusNotFound {
+		return errNotFound
+	}
+	if err != nil {
+		return err
+	}
+	metadata, ok := resource["metadata"].(map[string]any)
+	if !ok {
+		return errors.New("Certificate metadata is missing")
+	}
+	generation, _ := metadata["generation"].(float64)
+	status, _ := resource["status"].(map[string]any)
+	if status == nil {
+		status = make(map[string]any)
+		resource["status"] = status
+	}
+	conditions, _ := status["conditions"].([]any)
+	transitionTime := now.UTC().Format(time.RFC3339)
+	updated := map[string]any{
+		"type":               "Issuing",
+		"status":             "True",
+		"reason":             "ManuallyTriggered",
+		"message":            "Certificate re-issuance manually triggered",
+		"lastTransitionTime": transitionTime,
+		"observedGeneration": generation,
+	}
+	replaced := false
+	for index, value := range conditions {
+		condition, ok := value.(map[string]any)
+		if !ok || condition["type"] != "Issuing" {
+			continue
+		}
+		if condition["status"] == "True" {
+			if existing, ok := condition["lastTransitionTime"].(string); ok && existing != "" {
+				updated["lastTransitionTime"] = existing
+			}
+		}
+		conditions[index] = updated
+		replaced = true
+		break
+	}
+	if !replaced {
+		conditions = append(conditions, updated)
+	}
+	status["conditions"] = conditions
+	_, err = k.request(ctx, http.MethodPut, k.certificateURL(name)+"/status", resource, nil)
+	return err
+}
+
 func (k *kubeClient) deletePod(ctx context.Context, name string) error {
 	endpoint := fmt.Sprintf("%s/api/v1/namespaces/%s/pods/%s", k.baseURL, url.PathEscape(k.namespace), url.PathEscape(name))
 	_, err := k.request(ctx, http.MethodDelete, endpoint, nil, nil)
@@ -1332,6 +1733,14 @@ func (k *kubeClient) secretURL(name string) string {
 
 func (k *kubeClient) secretCollectionURL() string {
 	return fmt.Sprintf("%s/api/v1/namespaces/%s/secrets", k.baseURL, url.PathEscape(k.namespace))
+}
+
+func (k *kubeClient) certificateURL(name string) string {
+	return k.certificateCollectionURL() + "/" + url.PathEscape(name)
+}
+
+func (k *kubeClient) certificateCollectionURL() string {
+	return fmt.Sprintf("%s/apis/cert-manager.io/v1/namespaces/%s/certificates", k.baseURL, url.PathEscape(k.namespace))
 }
 
 func (k *kubeClient) request(ctx context.Context, method, endpoint string, body any, destination any) (int, error) {
