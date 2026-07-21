@@ -2,7 +2,7 @@
 
 This repository deploys a Postfix-to-Amazon-SES relay through Rancher
 Continuous Delivery (Fleet), together with a small local administration UI.
-The current application release is **0.4.0**.
+The current application release is **0.5.0**.
 The UI provides:
 
 1. A first-run configuration wizard and ongoing configuration editor.
@@ -30,10 +30,10 @@ external identity provider, analytics, or telemetry.
 - Namespace: `smtp`
 - Helm release and StatefulSet: `smtp-relay`
 - SMTP Service: `LoadBalancer`, TCP/25 externally to TCP/587 in Postfix
-- Admin Service: `LoadBalancer`, HTTPS/TCP 8443
+- Admin Service: `LoadBalancer`, HTTP/TCP 80 redirecting to HTTPS/TCP 443
 - Queue: 1 Gi persistent volume
 - Postfix image: `boky/postfix:5.1.0`, including native ARM64 support
-- Admin image: `ghcr.io/roach0816/smtp-admin:0.4.0`
+- Admin image: `ghcr.io/roach0816/smtp-admin:0.5.0`
 
 The pinned upstream Postfix chart is vendored at
 `deploy/smtp/charts/mail-5.1.0.tgz`. Rancher Fleet requires local Helm-chart
@@ -50,7 +50,7 @@ port-forward either service from the public Internet.
 | --- | --- |
 | `smtp-runtime-config` | Relay host, SES SMTP credentials, hostname, domains, networks, TLS policy, timezone, and log format |
 | `smtp-admin-auth` | Salted PBKDF2-SHA256 administrator password hash |
-| `smtp-admin-tls` | Auto-generated private key and self-signed HTTPS certificate |
+| `smtp-admin-tls` | Auto-generated self-signed keypair, or a cert-manager-managed keypair when enabled |
 
 The SMTP Secret is imported as Postfix environment variables when the pod
 starts. Saving configuration recreates the pod so Postfix receives the new
@@ -75,7 +75,7 @@ Pushing the `admin/` directory to `main` starts
 ARM64/AMD64 image to:
 
 ```text
-ghcr.io/roach0816/smtp-admin:0.4.0
+ghcr.io/roach0816/smtp-admin:0.5.0
 ```
 
 Before deploying, confirm the workflow completed and make the GHCR package
@@ -98,10 +98,61 @@ mail:
     storageClass: longhorn
 ```
 
-K3s ServiceLB reserves TCP/25 and TCP/8443 on eligible nodes. Verify those
+The LoadBalancer Services reserve TCP/25, TCP/80, and TCP/443. Verify those
 ports are free. To restrict the services to selected nodes, configure a K3s
 ServiceLB node pool and add matching `svccontroller.k3s.cattle.io/lbpool`
 labels to both Services in the chart values/templates.
+
+### Optional: one hostname and one MetalLB address
+
+SMTP and the admin interface can share a hostname and fixed MetalLB address
+because they use different ports and select the same pod. Choose an unused IP
+from the configured MetalLB pool, reserve it outside DHCP, and apply matching
+annotations to both Services:
+
+```yaml
+adminService:
+  annotations:
+    metallb.io/allow-shared-ip: smtp-relay
+    metallb.io/loadBalancerIPs: "10.10.0.33"
+
+mail:
+  service:
+    annotations:
+      metallb.io/allow-shared-ip: smtp-relay
+      metallb.io/loadBalancerIPs: "10.10.0.33"
+```
+
+The resulting endpoints are `smtp.roach3s.com:25` for SMTP and
+`https://smtp.roach3s.com/` for administration.
+
+### Optional: Let's Encrypt through cert-manager
+
+For a LAN-only service, use an existing ACME Issuer or ClusterIssuer configured
+with a DNS-01 solver. Find its name with:
+
+```sh
+kubectl get clusterissuer
+```
+
+Then enable the Certificate resource in `deploy/smtp/values.yaml`:
+
+```yaml
+global:
+  smtpAdmin:
+    certificate:
+      enabled: true
+      dnsName: smtp.roach3s.com
+      issuerRef:
+        name: letsencrypt-production
+        kind: ClusterIssuer
+        group: cert-manager.io
+```
+
+Replace `letsencrypt-production` with the actual issuer name. cert-manager
+writes and renews `smtp-admin-tls`; the admin process reads renewed projected
+keypairs without a pod restart. ACME provider credentials remain in the
+issuer's Kubernetes Secrets and are not stored in this repository.
 
 ## 4. Add the repository to Rancher Continuous Delivery
 
@@ -128,12 +179,13 @@ configuration and restarts the pod.
 Open the interface through any eligible K3s node:
 
 ```text
-https://<k3s-node-ip>:8443
+https://smtp.roach3s.com/
 ```
 
-The UI generates and persists a self-signed certificate. The browser will
-display a trust warning unless the certificate is replaced with one signed by
-your local certificate authority. The connection is still encrypted.
+Until internal DNS is configured, use `https://<admin-load-balancer-ip>/`.
+HTTP requests are redirected to HTTPS. When cert-manager integration is
+disabled, the UI generates and persists a self-signed certificate and the
+browser displays a trust warning. The connection is still encrypted.
 
 The wizard requests:
 
@@ -190,7 +242,7 @@ Docker relay available until the DNS TTL expires and clients are verified.
   privileges. It drops Linux capabilities, disallows privilege escalation,
   and uses a read-only root filesystem.
 
-LAN-only is not a substitute for a firewall. Do not publish ports 25 or 8443
+LAN-only is not a substitute for a firewall. Do not publish ports 25, 80, or 443
 through a router, public load balancer, tunnel, or reverse proxy without
 adding an appropriate security layer.
 
@@ -213,16 +265,18 @@ the root value. Run this before committing a release:
 ```
 
 The image workflow runs the same check and refuses to publish mismatched or
-malformed versions. Release `0.4.0` is a MINOR increment from `0.3.1` because it
-adds the rolling 24-hour processed-message statistic without an incompatible
-configuration change.
+malformed versions. Release `0.5.0` is a MINOR increment from `0.4.0` because it
+adds live SMTP endpoint discovery, standard HTTP/HTTPS ports, HTTP-to-HTTPS
+redirection, optional cert-manager TLS, and the recommended internal DNS
+mapping without an incompatible configuration change.
 
 ## Operations
 
-The Queue page refreshes on request, supports message-level management, and
-shows the number of unique messages successfully relayed in the preceding 24
-hours. A small rotating Postfix delivery log is kept on the existing queue
-volume, so this statistic needs no database or additional metrics container.
+The Queue page refreshes on request, supports message-level management, shows
+the number of unique messages successfully relayed in the preceding 24 hours,
+and displays the live SMTP LoadBalancer address alongside the configured DNS
+hostname. A small rotating Postfix delivery log is kept on the existing queue
+volume, so the statistic needs no database or additional metrics container.
 Equivalent CLI operations remain available:
 
 ```sh

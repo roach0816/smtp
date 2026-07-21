@@ -21,6 +21,10 @@ spec:
   loadBalancerSourceRanges:
     {{- toYaml .Values.adminService.loadBalancerSourceRanges | nindent 4 }}
   ports:
+    - name: http-admin
+      port: {{ .Values.adminService.httpPort }}
+      targetPort: http-redirect
+      protocol: TCP
     - name: https-admin
       port: {{ .Values.adminService.port }}
       targetPort: smtp-admin

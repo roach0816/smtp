@@ -1,0 +1,17 @@
+{{- if .Values.global.smtpAdmin.certificate.enabled }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: smtp-relay-admin
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "smtp-relay.labels" . | nindent 4 }}
+spec:
+  secretName: {{ .Values.global.smtpAdmin.tlsSecret | quote }}
+  dnsNames:
+    - {{ required "global.smtpAdmin.certificate.dnsName is required when cert-manager integration is enabled" .Values.global.smtpAdmin.certificate.dnsName | quote }}
+  issuerRef:
+    name: {{ required "global.smtpAdmin.certificate.issuerRef.name is required when cert-manager integration is enabled" .Values.global.smtpAdmin.certificate.issuerRef.name | quote }}
+    kind: {{ .Values.global.smtpAdmin.certificate.issuerRef.kind | quote }}
+    group: {{ .Values.global.smtpAdmin.certificate.issuerRef.group | quote }}
+{{- end }}

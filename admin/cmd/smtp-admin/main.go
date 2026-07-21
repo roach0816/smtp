@@ -69,6 +69,7 @@ type app struct {
 	authSecret    string
 	tlsSecret     string
 	podName       string
+	smtpService   string
 	setupCSRF     string
 	sessions      *sessionStore
 	loginAttempts *attemptStore
@@ -101,6 +102,10 @@ type pageData struct {
 	Deferred      int
 	Processed24h  int
 	StatsError    string
+	SMTPHostname  string
+	SMTPAddress   string
+	SMTPPort      int
+	EndpointError string
 	AdminPort     string
 	ShowSecrets   bool
 	Authenticated bool
@@ -170,6 +175,7 @@ func main() {
 		authSecret:    envOr("AUTH_SECRET", "smtp-admin-auth"),
 		tlsSecret:     envOr("TLS_SECRET", "smtp-admin-tls"),
 		podName:       envOr("POD_NAME", "smtp-relay-0"),
+		smtpService:   envOr("SMTP_SERVICE", "smtp-relay"),
 		setupCSRF:     setupCSRF,
 		sessions:      newSessionStore(),
 		loginAttempts: newAttemptStore(),
@@ -204,14 +210,34 @@ func main() {
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    16 << 10,
 	}
-	certificate, err := a.ensureTLSCertificate(context.Background())
-	if err != nil {
-		logger.Fatalf("initialize HTTPS certificate: %v", err)
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+	if envBool("TLS_MANAGED_EXTERNALLY") {
+		certificateFile := envOr("TLS_CERT_FILE", "/var/run/smtp-admin-tls/tls.crt")
+		privateKeyFile := envOr("TLS_KEY_FILE", "/var/run/smtp-admin-tls/tls.key")
+		waitContext, cancelWait := context.WithTimeout(context.Background(), 2*time.Minute)
+		if err := waitForTLSCertificate(waitContext, certificateFile, privateKeyFile); err != nil {
+			cancelWait()
+			logger.Fatalf("wait for cert-manager certificate: %v", err)
+		}
+		cancelWait()
+		// Kubernetes updates projected Secret volumes atomically. Loading the
+		// keypair for each new TLS connection makes cert-manager renewals visible
+		// without restarting the pod.
+		tlsConfig.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			certificate, err := tls.LoadX509KeyPair(certificateFile, privateKeyFile)
+			if err != nil {
+				return nil, err
+			}
+			return &certificate, nil
+		}
+	} else {
+		certificate, err := a.ensureTLSCertificate(context.Background())
+		if err != nil {
+			logger.Fatalf("initialize HTTPS certificate: %v", err)
+		}
+		tlsConfig.Certificates = []tls.Certificate{certificate}
 	}
-	server.TLSConfig = &tls.Config{
-		Certificates: []tls.Certificate{certificate},
-		MinVersion:   tls.VersionTLS12,
-	}
+	server.TLSConfig = tlsConfig
 
 	go func() {
 		logger.Printf("listening with HTTPS on %s", server.Addr)
@@ -220,12 +246,48 @@ func main() {
 		}
 	}()
 
+	var redirectServer *http.Server
+	if redirectAddress := os.Getenv("HTTP_LISTEN_ADDRESS"); redirectAddress != "" {
+		redirectServer = &http.Server{
+			Addr:              redirectAddress,
+			Handler:           httpsRedirectHandler(os.Getenv("ADMIN_HOSTNAME")),
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       10 * time.Second,
+			WriteTimeout:      10 * time.Second,
+			IdleTimeout:       30 * time.Second,
+			MaxHeaderBytes:    8 << 10,
+		}
+		go func() {
+			logger.Printf("redirecting HTTP to HTTPS on %s", redirectServer.Addr)
+			if err := redirectServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Fatalf("serve HTTP redirect: %v", err)
+			}
+		}()
+	}
+
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = server.Shutdown(ctx)
+	if redirectServer != nil {
+		_ = redirectServer.Shutdown(ctx)
+	}
+}
+
+func httpsRedirectHandler(configuredHostname string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hostname := configuredHostname
+		if hostname == "" {
+			hostname = r.Host
+			if host, _, err := net.SplitHostPort(r.Host); err == nil {
+				hostname = host
+			}
+		}
+		target := url.URL{Scheme: "https", Host: hostname, Path: r.URL.Path, RawQuery: r.URL.RawQuery}
+		http.Redirect(w, r, target.String(), http.StatusPermanentRedirect)
+	})
 }
 
 func securityHeaders(next http.Handler) http.Handler {
@@ -471,6 +533,8 @@ func (a *app) queueGet(w http.ResponseWriter, r *http.Request) {
 	session, _ := a.sessions.fromRequest(r)
 	messages, err := loadQueue(r.Context())
 	processed, statsErr := countProcessedMessages(time.Now(), mailLogPath, mailLogPath+".1")
+	smtpAddress, smtpPort, endpointErr := a.kube.getServiceEndpoint(r.Context(), a.smtpService)
+	configSecret, _, configErr := a.kube.getSecret(r.Context(), a.configSecret)
 	data := pageData{
 		Title:         "Mail queue",
 		CSRF:          session.CSRF,
@@ -479,12 +543,25 @@ func (a *app) queueGet(w http.ResponseWriter, r *http.Request) {
 		Queue:         messages,
 		QueueCount:    len(messages),
 		Processed24h:  processed,
+		SMTPAddress:   smtpAddress,
+		SMTPPort:      smtpPort,
 	}
 	if err != nil {
 		data.QueueError = err.Error()
 	}
 	if statsErr != nil {
 		data.StatsError = statsErr.Error()
+	}
+	if endpointErr != nil {
+		data.EndpointError = endpointErr.Error()
+	}
+	if configErr != nil {
+		if data.EndpointError != "" {
+			data.EndpointError += "; "
+		}
+		data.EndpointError += "read configured hostname: " + configErr.Error()
+	} else {
+		data.SMTPHostname = configFromSecret(configSecret).Hostname
 	}
 	for _, message := range messages {
 		data.QueueBytes += message.MessageSize
@@ -635,6 +712,24 @@ func (a *app) ensureTLSCertificate(ctx context.Context) (tls.Certificate, error)
 		return tls.Certificate{}, err
 	}
 	return tls.X509KeyPair(certificatePEM, privateKeyPEM)
+}
+
+func waitForTLSCertificate(ctx context.Context, certificateFile, privateKeyFile string) error {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	var lastErr error
+	for {
+		if _, err := tls.LoadX509KeyPair(certificateFile, privateKeyFile); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w: %v", ctx.Err(), lastErr)
+		case <-ticker.C:
+		}
+	}
 }
 
 func defaultConfig() smtpConfig {
@@ -913,6 +1008,12 @@ func envOr(name, fallback string) string {
 	return fallback
 }
 
+func envBool(name string) bool {
+	value := strings.TrimSpace(os.Getenv(name))
+	parsed, err := strconv.ParseBool(value)
+	return err == nil && parsed
+}
+
 // Password hashes use PBKDF2-HMAC-SHA256 with a per-password random salt. The
 // implementation is local to keep the runtime dependency-free.
 func hashPassword(password string) (string, error) {
@@ -1102,6 +1203,33 @@ type resourceMetadata struct {
 	ResourceVersion string `json:"resourceVersion,omitempty"`
 }
 
+type serviceResource struct {
+	Spec   serviceSpec   `json:"spec"`
+	Status serviceStatus `json:"status"`
+}
+
+type serviceSpec struct {
+	Ports []servicePort `json:"ports"`
+}
+
+type servicePort struct {
+	Name string `json:"name"`
+	Port int    `json:"port"`
+}
+
+type serviceStatus struct {
+	LoadBalancer loadBalancerStatus `json:"loadBalancer"`
+}
+
+type loadBalancerStatus struct {
+	Ingress []loadBalancerIngress `json:"ingress"`
+}
+
+type loadBalancerIngress struct {
+	IP       string `json:"ip"`
+	Hostname string `json:"hostname"`
+}
+
 func newInClusterKubeClient() (*kubeClient, error) {
 	host := os.Getenv("KUBERNETES_SERVICE_HOST")
 	port := envOr("KUBERNETES_SERVICE_PORT_HTTPS", "443")
@@ -1167,6 +1295,35 @@ func (k *kubeClient) deletePod(ctx context.Context, name string) error {
 	endpoint := fmt.Sprintf("%s/api/v1/namespaces/%s/pods/%s", k.baseURL, url.PathEscape(k.namespace), url.PathEscape(name))
 	_, err := k.request(ctx, http.MethodDelete, endpoint, nil, nil)
 	return err
+}
+
+func (k *kubeClient) getServiceEndpoint(ctx context.Context, name string) (string, int, error) {
+	endpoint := fmt.Sprintf("%s/api/v1/namespaces/%s/services/%s", k.baseURL, url.PathEscape(k.namespace), url.PathEscape(name))
+	var service serviceResource
+	if _, err := k.request(ctx, http.MethodGet, endpoint, nil, &service); err != nil {
+		return "", 0, fmt.Errorf("read SMTP Service: %w", err)
+	}
+	port := 0
+	for _, candidate := range service.Spec.Ports {
+		if port == 0 || candidate.Name == "smtp" {
+			port = candidate.Port
+		}
+		if candidate.Name == "smtp" {
+			break
+		}
+	}
+	if len(service.Status.LoadBalancer.Ingress) == 0 {
+		return "", port, errors.New("SMTP LoadBalancer address has not been assigned")
+	}
+	ingress := service.Status.LoadBalancer.Ingress[0]
+	address := ingress.IP
+	if address == "" {
+		address = ingress.Hostname
+	}
+	if address == "" {
+		return "", port, errors.New("SMTP LoadBalancer address is empty")
+	}
+	return address, port, nil
 }
 
 func (k *kubeClient) secretURL(name string) string {

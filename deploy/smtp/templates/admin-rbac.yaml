@@ -8,7 +8,7 @@ metadata:
 rules:
   # The app hard-codes the three Secret names. Kubernetes cannot apply a
   # resourceNames restriction to create requests, so create is namespace-wide;
-  # reads and updates are restricted to only these two Secrets.
+  # reads and updates are restricted to only these three Secrets.
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["create"]
@@ -25,6 +25,12 @@ rules:
     resources: ["pods"]
     resourceNames: ["smtp-relay-0"]
     verbs: ["delete"]
+  # Read the live MetalLB address for the SMTP endpoint shown in the UI.
+  - apiGroups: [""]
+    resources: ["services"]
+    resourceNames:
+      - {{ .Values.global.smtpAdmin.smtpService | quote }}
+    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

@@ -75,6 +75,19 @@ func TestValidSetupCSRF(t *testing.T) {
 	}
 }
 
+func TestHTTPSRedirect(t *testing.T) {
+	request := httptest.NewRequest(http.MethodGet, "http://10.10.0.33/setup?first=true", nil)
+	recorder := httptest.NewRecorder()
+	httpsRedirectHandler("smtp.roach3s.com").ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusPermanentRedirect {
+		t.Fatalf("status = %d, want %d", recorder.Code, http.StatusPermanentRedirect)
+	}
+	if location := recorder.Header().Get("Location"); location != "https://smtp.roach3s.com/setup?first=true" {
+		t.Fatalf("Location = %q", location)
+	}
+}
+
 func TestCountProcessedMessages(t *testing.T) {
 	now := time.Date(2026, time.July, 21, 15, 0, 0, 0, time.UTC)
 	line := func(timestamp time.Time, service, queueID, status string) string {
@@ -112,7 +125,7 @@ func TestCountProcessedMessages(t *testing.T) {
 
 func TestTemplatesRender(t *testing.T) {
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.4.0-test" },
+		"appVersion":    func() string { return "0.5.0-test" },
 		"formatTime":    func(int64) string { return "now" },
 		"formatBytes":   formatBytes,
 		"recipientList": func([]queueRecipient) string { return "recipient@example.com" },
@@ -186,6 +199,43 @@ func TestTLSCertificateIsPersistedInSecret(t *testing.T) {
 	if len(secrets["smtp-admin-tls"].Data["tls.key"]) == 0 {
 		t.Fatal("TLS private key was not stored")
 	}
+	directory := t.TempDir()
+	certificateFile := filepath.Join(directory, "tls.crt")
+	privateKeyFile := filepath.Join(directory, "tls.key")
+	if err := os.WriteFile(certificateFile, secrets["smtp-admin-tls"].Data["tls.crt"], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(privateKeyFile, secrets["smtp-admin-tls"].Data["tls.key"], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitContext, cancelWait := context.WithTimeout(context.Background(), time.Second)
+	defer cancelWait()
+	if err := waitForTLSCertificate(waitContext, certificateFile, privateKeyFile); err != nil {
+		t.Fatalf("managed TLS keypair was not accepted: %v", err)
+	}
+}
+
+func TestGetServiceEndpoint(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/namespaces/smtp/services/smtp-relay" {
+			return &http.Response{StatusCode: http.StatusNotFound, Status: http.StatusText(http.StatusNotFound), Header: make(http.Header), Body: io.NopCloser(strings.NewReader("not found"))}, nil
+		}
+		var body bytes.Buffer
+		_ = json.NewEncoder(&body).Encode(serviceResource{
+			Spec:   serviceSpec{Ports: []servicePort{{Name: "smtp", Port: 25}}},
+			Status: serviceStatus{LoadBalancer: loadBalancerStatus{Ingress: []loadBalancerIngress{{IP: "10.10.0.33"}}}},
+		})
+		return &http.Response{StatusCode: http.StatusOK, Status: http.StatusText(http.StatusOK), Header: make(http.Header), Body: io.NopCloser(&body)}, nil
+	})}
+	kube := &kubeClient{baseURL: "https://kubernetes.test", namespace: "smtp", token: "test-token", client: client}
+
+	address, port, err := kube.getServiceEndpoint(context.Background(), "smtp-relay")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if address != "10.10.0.33" || port != 25 {
+		t.Fatalf("endpoint = %s:%d, want 10.10.0.33:25", address, port)
+	}
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -200,7 +250,7 @@ func TestWriteUIPreview(t *testing.T) {
 		t.Skip("SMTP_ADMIN_PREVIEW_DIR is not set")
 	}
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.4.0-preview" },
+		"appVersion":    func() string { return "0.5.0-preview" },
 		"formatTime":    func(int64) string { return "2026-07-21 09:45 EDT" },
 		"formatBytes":   formatBytes,
 		"recipientList": func(recipients []queueRecipient) string { return recipients[0].Address },
@@ -221,6 +271,7 @@ func TestWriteUIPreview(t *testing.T) {
 		"config.html": {name: "config", data: pageData{Title: "Configuration", CSRF: "preview", Config: defaultConfig(), Configured: true, Authenticated: true}},
 		"queue.html": {name: "queue", data: pageData{
 			Title: "Mail queue", CSRF: "preview", Authenticated: true, QueueCount: 2, QueueBytes: 14336, Deferred: 1, Processed24h: 27,
+			SMTPHostname: "smtp.roach3s.com", SMTPAddress: "10.10.0.33", SMTPPort: 25,
 			Queue: []queueMessage{
 				{QueueName: "active", QueueID: "A31F42C900", ArrivalTime: time.Now().Unix(), MessageSize: 4096, Sender: "alerts@roach3s.com", Recipients: []queueRecipient{{Address: "admin@example.com"}}},
 				{QueueName: "deferred", QueueID: "B84719D122", ArrivalTime: time.Now().Add(-20 * time.Minute).Unix(), MessageSize: 10240, Sender: "system@colinroach.com", Recipients: []queueRecipient{{Address: "recipient@example.net", DelayReason: "Connection timed out while contacting the upstream relay."}}},

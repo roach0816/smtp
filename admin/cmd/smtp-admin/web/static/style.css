@@ -59,6 +59,10 @@ button:hover, .button:hover { background: #edf2ef; }
 .stats article { padding: 20px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
 .stats strong { display: block; font-size: 1.65rem; }
 .stats span { color: var(--muted); }
+.endpoint-card { display: flex; justify-content: space-between; align-items: center; gap: 24px; margin: 0 0 24px; padding: 20px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+.endpoint-card h2, .endpoint-card p { margin-bottom: 0; }
+.dns-mapping { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 12px 14px; border-radius: 9px; background: #edf2ef; }
+.dns-mapping code { font-size: .9rem; font-weight: 700; }
 .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
 table { width: 100%; border-collapse: collapse; font-size: .9rem; }
 th, td { padding: 14px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
@@ -82,5 +86,6 @@ footer { padding: 28px; color: var(--muted); text-align: center; font-size: .82r
   .container { margin-top: 24px; }
   .grid.two, .stats { grid-template-columns: 1fr; }
   .title-row { align-items: flex-start; flex-direction: column; }
+  .endpoint-card { align-items: flex-start; flex-direction: column; }
   .login-card { margin-top: 4vh; padding: 24px; }
 }
