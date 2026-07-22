@@ -43,14 +43,14 @@
   </div>
 
   {{if .CertificateProgress.Visible}}
-  <div class="issuance-card">
-    <div class="certificate-heading">
-      <div>
-        <p class="eyebrow">cert-manager</p>
-        <h2>Issuance progress</h2>
-      </div>
-      {{if .CertificateProgress.InProgress}}<span class="muted">Refreshing every 5 seconds</span>{{end}}
-    </div>
+  <details class="issuance-card" {{if .CertificateProgress.InProgress}}open{{end}}>
+    <summary class="issuance-summary">
+      <span class="issuance-summary-title">
+        <span class="eyebrow">cert-manager</span>
+        <span class="issuance-heading">Issuance progress</span>
+      </span>
+      {{if .CertificateProgress.InProgress}}<span class="issuance-state active">Refreshing every 5 seconds</span>{{else}}<span class="issuance-state">Show details</span>{{end}}
+    </summary>
     <ol class="issuance-steps">
       {{range .CertificateProgress.Steps}}
       <li class="{{.Class}}">
@@ -62,7 +62,7 @@
       </li>
       {{end}}
     </ol>
-  </div>
+  </details>
   {{end}}
 
   <form method="post" action="/certificate" class="stack">

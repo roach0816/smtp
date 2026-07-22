@@ -57,6 +57,7 @@ var (
 	hostnamePattern        = regexp.MustCompile(`(?i)^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 	timezonePattern        = regexp.MustCompile(`^[A-Za-z0-9_+./-]{1,80}$`)
 	restrictPattern        = regexp.MustCompile(`^[A-Za-z0-9_, ]{1,500}$`)
+	postfixDurationPattern = regexp.MustCompile(`^[0-9]+[smhdw]?$`)
 	queueIDPattern         = regexp.MustCompile(`^[A-Za-z0-9]{5,64}$`)
 	resourcePattern        = regexp.MustCompile(`^[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?$`)
 	queueManagerLogPattern = regexp.MustCompile(`(?i)\bpostfix/qmgr\[[0-9]+\]:\s+([a-z0-9]{5,64}):.*\bfrom=<([^>]*)>`)
@@ -92,6 +93,16 @@ type smtpConfig struct {
 	RecipientRestrictions string
 	TLSSecurityLevel      string
 	LogFormat             string
+	MessageSizeLimit      string
+	RecipientLimit        string
+	ClientConnectionLimit string
+	ClientConnectionRate  string
+	ClientMessageRate     string
+	MaximalQueueLifetime  string
+	BounceQueueLifetime   string
+	DelayWarningTime      string
+	HELORequired          string
+	TLSLogLevel           string
 }
 
 type pageData struct {
@@ -109,6 +120,7 @@ type pageData struct {
 	Held                int
 	OldestQueued        string
 	MailStats           mailStatisticsView
+	ActivityChart       activityChartView
 	StatsError          string
 	SMTPHostname        string
 	SMTPAddress         string
@@ -198,6 +210,7 @@ type mailStatistics struct {
 	DeliveryDelaySamples int
 	LastSuccessfulRelay  time.Time
 	LatestIssue          mailIssue
+	HourlyActivity       []mailActivityBucket
 }
 
 type mailIssue struct {
@@ -224,6 +237,30 @@ type queueSummary struct {
 	Deferred      int
 	Held          int
 	OldestMessage string
+}
+
+type mailActivityBucket struct {
+	Start     time.Time
+	Delivered int
+	Issues    int
+}
+
+type activityChartView struct {
+	Buckets []activityChartBucketView
+	Maximum int
+	Empty   bool
+}
+
+type activityChartBucketView struct {
+	X          int
+	IssuesX    int
+	DeliveredY int
+	DeliveredH int
+	IssuesY    int
+	IssuesH    int
+	Label      string
+	ShowLabel  bool
+	Summary    string
 }
 
 func main() {
@@ -632,23 +669,21 @@ func (a *app) queueGet(w http.ResponseWriter, r *http.Request) {
 	queueStats := summarizeQueue(now, messages)
 	smtpAddress, smtpPort, endpointErr := a.kube.getServiceEndpoint(r.Context(), a.smtpService)
 	configSecret, _, configErr := a.kube.getSecret(r.Context(), a.configSecret)
-	certificate, certificateErr := a.certificateStatus(r.Context())
 	data := pageData{
-		Title:            "Mail queue",
-		CSRF:             session.CSRF,
-		Authenticated:    true,
-		Notice:           r.URL.Query().Get("notice"),
-		Queue:            messages,
-		QueueCount:       len(messages),
-		QueueBytes:       queueStats.Bytes,
-		Deferred:         queueStats.Deferred,
-		Held:             queueStats.Held,
-		OldestQueued:     queueStats.OldestMessage,
-		MailStats:        buildMailStatisticsView(now, statistics),
-		SMTPAddress:      smtpAddress,
-		SMTPPort:         smtpPort,
-		Certificate:      certificate,
-		CertificateError: errorString(certificateErr),
+		Title:         "Dashboard",
+		CSRF:          session.CSRF,
+		Authenticated: true,
+		Notice:        r.URL.Query().Get("notice"),
+		Queue:         messages,
+		QueueCount:    len(messages),
+		QueueBytes:    queueStats.Bytes,
+		Deferred:      queueStats.Deferred,
+		Held:          queueStats.Held,
+		OldestQueued:  queueStats.OldestMessage,
+		MailStats:     buildMailStatisticsView(now, statistics),
+		ActivityChart: buildActivityChartView(statistics.HourlyActivity),
+		SMTPAddress:   smtpAddress,
+		SMTPPort:      smtpPort,
 	}
 	if err != nil {
 		data.QueueError = err.Error()
@@ -1155,6 +1190,16 @@ func configFromForm(r *http.Request) smtpConfig {
 		RecipientRestrictions: strings.TrimSpace(r.FormValue("recipient_restrictions")),
 		TLSSecurityLevel:      strings.TrimSpace(r.FormValue("tls_security_level")),
 		LogFormat:             strings.TrimSpace(r.FormValue("log_format")),
+		MessageSizeLimit:      strings.TrimSpace(r.FormValue("message_size_limit")),
+		RecipientLimit:        strings.TrimSpace(r.FormValue("recipient_limit")),
+		ClientConnectionLimit: strings.TrimSpace(r.FormValue("client_connection_limit")),
+		ClientConnectionRate:  strings.TrimSpace(r.FormValue("client_connection_rate")),
+		ClientMessageRate:     strings.TrimSpace(r.FormValue("client_message_rate")),
+		MaximalQueueLifetime:  strings.TrimSpace(r.FormValue("maximal_queue_lifetime")),
+		BounceQueueLifetime:   strings.TrimSpace(r.FormValue("bounce_queue_lifetime")),
+		DelayWarningTime:      strings.TrimSpace(r.FormValue("delay_warning_time")),
+		HELORequired:          strings.TrimSpace(r.FormValue("helo_required")),
+		TLSLogLevel:           strings.TrimSpace(r.FormValue("tls_log_level")),
 	}
 }
 
@@ -1169,6 +1214,16 @@ func configFromSecret(data map[string][]byte) smtpConfig {
 		RecipientRestrictions: string(data["POSTFIX_smtpd_recipient_restrictions"]),
 		TLSSecurityLevel:      string(data["POSTFIX_smtp_tls_security_level"]),
 		LogFormat:             string(data["LOG_FORMAT"]),
+		MessageSizeLimit:      string(data["POSTFIX_message_size_limit"]),
+		RecipientLimit:        string(data["POSTFIX_smtpd_recipient_limit"]),
+		ClientConnectionLimit: string(data["POSTFIX_smtpd_client_connection_count_limit"]),
+		ClientConnectionRate:  string(data["POSTFIX_smtpd_client_connection_rate_limit"]),
+		ClientMessageRate:     string(data["POSTFIX_smtpd_client_message_rate_limit"]),
+		MaximalQueueLifetime:  string(data["POSTFIX_maximal_queue_lifetime"]),
+		BounceQueueLifetime:   string(data["POSTFIX_bounce_queue_lifetime"]),
+		DelayWarningTime:      string(data["POSTFIX_delay_warning_time"]),
+		HELORequired:          string(data["POSTFIX_smtpd_helo_required"]),
+		TLSLogLevel:           string(data["POSTFIX_smtp_tls_loglevel"]),
 	}
 }
 
@@ -1177,7 +1232,7 @@ func (c smtpConfig) secretData(existing map[string][]byte) map[string][]byte {
 	if len(password) == 0 && existing != nil {
 		password = existing["RELAYHOST_PASSWORD"]
 	}
-	return map[string][]byte{
+	data := map[string][]byte{
 		"TZ":                                   []byte(c.Timezone),
 		"LOG_FORMAT":                           []byte(c.LogFormat),
 		"RELAYHOST":                            []byte(c.RelayHost),
@@ -1189,6 +1244,24 @@ func (c smtpConfig) secretData(existing map[string][]byte) map[string][]byte {
 		"POSTFIX_smtpd_recipient_restrictions": []byte(c.RecipientRestrictions),
 		"POSTFIX_smtp_tls_security_level":      []byte(c.TLSSecurityLevel),
 	}
+	optional := map[string]string{
+		"POSTFIX_message_size_limit":                  c.MessageSizeLimit,
+		"POSTFIX_smtpd_recipient_limit":               c.RecipientLimit,
+		"POSTFIX_smtpd_client_connection_count_limit": c.ClientConnectionLimit,
+		"POSTFIX_smtpd_client_connection_rate_limit":  c.ClientConnectionRate,
+		"POSTFIX_smtpd_client_message_rate_limit":     c.ClientMessageRate,
+		"POSTFIX_maximal_queue_lifetime":              c.MaximalQueueLifetime,
+		"POSTFIX_bounce_queue_lifetime":               c.BounceQueueLifetime,
+		"POSTFIX_delay_warning_time":                  c.DelayWarningTime,
+		"POSTFIX_smtpd_helo_required":                 c.HELORequired,
+		"POSTFIX_smtp_tls_loglevel":                   c.TLSLogLevel,
+	}
+	for key, value := range optional {
+		if value != "" {
+			data[key] = []byte(value)
+		}
+	}
+	return data
 }
 
 func validateConfig(c smtpConfig, passwordRequired bool) error {
@@ -1241,6 +1314,47 @@ func validateConfig(c smtpConfig, passwordRequired bool) error {
 	if c.LogFormat != "json" && c.LogFormat != "plain" {
 		return errors.New("log format must be json or plain")
 	}
+	if err := validateOptionalInteger("message size limit", c.MessageSizeLimit, 0, 1<<40); err != nil {
+		return err
+	}
+	if err := validateOptionalInteger("recipient limit", c.RecipientLimit, 1, 1_000_000); err != nil {
+		return err
+	}
+	if err := validateOptionalInteger("client connection limit", c.ClientConnectionLimit, 0, 1_000_000); err != nil {
+		return err
+	}
+	if err := validateOptionalInteger("client connection rate", c.ClientConnectionRate, 0, 1_000_000); err != nil {
+		return err
+	}
+	if err := validateOptionalInteger("client message rate", c.ClientMessageRate, 0, 1_000_000); err != nil {
+		return err
+	}
+	for label, value := range map[string]string{
+		"maximal queue lifetime": c.MaximalQueueLifetime,
+		"bounce queue lifetime":  c.BounceQueueLifetime,
+		"delay warning time":     c.DelayWarningTime,
+	} {
+		if value != "" && !postfixDurationPattern.MatchString(value) {
+			return fmt.Errorf("%s must be a number optionally followed by s, m, h, d, or w", label)
+		}
+	}
+	if c.HELORequired != "" && c.HELORequired != "yes" && c.HELORequired != "no" {
+		return errors.New("HELO requirement must be yes, no, or left blank")
+	}
+	if err := validateOptionalInteger("TLS log level", c.TLSLogLevel, 0, 4); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateOptionalInteger(label, value string, minimum, maximum int64) error {
+	if value == "" {
+		return nil
+	}
+	parsed, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || parsed < minimum || parsed > maximum {
+		return fmt.Errorf("%s must be a whole number from %d to %d", label, minimum, maximum)
+	}
 	return nil
 }
 
@@ -1287,7 +1401,9 @@ func collectMailStatistics(now time.Time, paths ...string) (mailStatistics, erro
 	accepted := make(map[string]struct{})
 	delivered24h := make(map[string]struct{})
 	delivered1h := make(map[string]struct{})
+	deliveredAt := make(map[string]time.Time)
 	bounced := make(map[string]struct{})
+	issueTimes := make([]time.Time, 0)
 	deliveryDelays := make([]float64, 0)
 	statistics := mailStatistics{}
 	for _, path := range paths {
@@ -1321,6 +1437,9 @@ func collectMailStatistics(now time.Time, paths ...string) (mailStatistics, erro
 				switch strings.ToLower(match[2]) {
 				case "sent":
 					delivered24h[queueID] = struct{}{}
+					if existing, ok := deliveredAt[queueID]; !ok || timestamp.Before(existing) {
+						deliveredAt[queueID] = timestamp
+					}
 					if !timestamp.Before(cutoff1h) {
 						delivered1h[queueID] = struct{}{}
 					}
@@ -1334,15 +1453,18 @@ func collectMailStatistics(now time.Time, paths ...string) (mailStatistics, erro
 					}
 				case "deferred":
 					statistics.DeferredAttempts24h++
+					issueTimes = append(issueTimes, timestamp)
 					statistics.LatestIssue = newerIssue(statistics.LatestIssue, timestamp, classifyMailIssue(message, "deferred"))
 				case "bounced":
 					bounced[queueID] = struct{}{}
+					issueTimes = append(issueTimes, timestamp)
 					statistics.LatestIssue = newerIssue(statistics.LatestIssue, timestamp, classifyMailIssue(message, "bounced"))
 				}
 			}
 
 			if rejectedLogPattern.MatchString(message) {
 				statistics.Rejected24h++
+				issueTimes = append(issueTimes, timestamp)
 				statistics.LatestIssue = newerIssue(statistics.LatestIssue, timestamp, classifyMailIssue(message, "rejected"))
 			}
 		}
@@ -1361,7 +1483,34 @@ func collectMailStatistics(now time.Time, paths ...string) (mailStatistics, erro
 	statistics.Bounced24h = len(bounced)
 	statistics.P95DeliveryDelay = percentile95Duration(deliveryDelays)
 	statistics.DeliveryDelaySamples = len(deliveryDelays)
+	statistics.HourlyActivity = buildHourlyActivity(now, deliveredAt, issueTimes)
 	return statistics, nil
+}
+
+func buildHourlyActivity(now time.Time, deliveredAt map[string]time.Time, issueTimes []time.Time) []mailActivityBucket {
+	start := now.Add(-24 * time.Hour)
+	buckets := make([]mailActivityBucket, 24)
+	for index := range buckets {
+		buckets[index].Start = start.Add(time.Duration(index) * time.Hour)
+	}
+	bucketIndex := func(timestamp time.Time) int {
+		index := int(timestamp.Sub(start) / time.Hour)
+		if index == len(buckets) && timestamp.Equal(now) {
+			return len(buckets) - 1
+		}
+		return index
+	}
+	for _, timestamp := range deliveredAt {
+		if index := bucketIndex(timestamp); index >= 0 && index < len(buckets) {
+			buckets[index].Delivered++
+		}
+	}
+	for _, timestamp := range issueTimes {
+		if index := bucketIndex(timestamp); index >= 0 && index < len(buckets) {
+			buckets[index].Issues++
+		}
+	}
+	return buckets
 }
 
 func newerIssue(current mailIssue, occurredAt time.Time, category string) mailIssue {
@@ -1480,6 +1629,50 @@ func buildMailStatisticsView(now time.Time, statistics mailStatistics) mailStati
 	if statistics.LatestIssue.Category != "" {
 		view.LatestIssueCategory = statistics.LatestIssue.Category
 		view.LatestIssueTime = formatDashboardTime(statistics.LatestIssue.OccurredAt)
+	}
+	return view
+}
+
+func buildActivityChartView(activity []mailActivityBucket) activityChartView {
+	view := activityChartView{Empty: true}
+	for _, bucket := range activity {
+		if bucket.Delivered > view.Maximum {
+			view.Maximum = bucket.Delivered
+		}
+		if bucket.Issues > view.Maximum {
+			view.Maximum = bucket.Issues
+		}
+	}
+	if view.Maximum == 0 {
+		view.Maximum = 1
+	} else {
+		view.Empty = false
+	}
+	const baseline, chartHeight = 170, 140
+	barHeight := func(value int) int {
+		if value == 0 {
+			return 0
+		}
+		height := int(math.Round(float64(value) / float64(view.Maximum) * chartHeight))
+		if height < 3 {
+			return 3
+		}
+		return height
+	}
+	for index, bucket := range activity {
+		deliveredHeight := barHeight(bucket.Delivered)
+		issuesHeight := barHeight(bucket.Issues)
+		view.Buckets = append(view.Buckets, activityChartBucketView{
+			X:          18 + index*28,
+			IssuesX:    28 + index*28,
+			DeliveredY: baseline - deliveredHeight,
+			DeliveredH: deliveredHeight,
+			IssuesY:    baseline - issuesHeight,
+			IssuesH:    issuesHeight,
+			Label:      bucket.Start.Local().Format("3 PM"),
+			ShowLabel:  index%4 == 0 || index == len(activity)-1,
+			Summary:    fmt.Sprintf("%s: %d delivered, %d issues", bucket.Start.Local().Format("Jan 2, 3 PM"), bucket.Delivered, bucket.Issues),
+		})
 	}
 	return view
 }

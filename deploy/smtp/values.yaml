@@ -2,7 +2,7 @@ global:
   smtpAdmin:
     image:
       repository: ghcr.io/roach0816/smtp-admin
-      tag: "0.9.0"
+      tag: "0.10.0"
       pullPolicy: IfNotPresent
     listenAddress: ":8443"
     httpListenAddress: ":8080"
@@ -102,6 +102,56 @@ mail:
         secretKeyRef:
           <<: *runtime-secret-key
           key: POSTFIX_smtp_tls_security_level
+    - name: POSTFIX_message_size_limit
+      valueFrom:
+        secretKeyRef:
+          <<: *runtime-secret-key
+          key: POSTFIX_message_size_limit
+    - name: POSTFIX_smtpd_recipient_limit
+      valueFrom:
+        secretKeyRef:
+          <<: *runtime-secret-key
+          key: POSTFIX_smtpd_recipient_limit
+    - name: POSTFIX_smtpd_client_connection_count_limit
+      valueFrom:
+        secretKeyRef:
+          <<: *runtime-secret-key
+          key: POSTFIX_smtpd_client_connection_count_limit
+    - name: POSTFIX_smtpd_client_connection_rate_limit
+      valueFrom:
+        secretKeyRef:
+          <<: *runtime-secret-key
+          key: POSTFIX_smtpd_client_connection_rate_limit
+    - name: POSTFIX_smtpd_client_message_rate_limit
+      valueFrom:
+        secretKeyRef:
+          <<: *runtime-secret-key
+          key: POSTFIX_smtpd_client_message_rate_limit
+    - name: POSTFIX_maximal_queue_lifetime
+      valueFrom:
+        secretKeyRef:
+          <<: *runtime-secret-key
+          key: POSTFIX_maximal_queue_lifetime
+    - name: POSTFIX_bounce_queue_lifetime
+      valueFrom:
+        secretKeyRef:
+          <<: *runtime-secret-key
+          key: POSTFIX_bounce_queue_lifetime
+    - name: POSTFIX_delay_warning_time
+      valueFrom:
+        secretKeyRef:
+          <<: *runtime-secret-key
+          key: POSTFIX_delay_warning_time
+    - name: POSTFIX_smtpd_helo_required
+      valueFrom:
+        secretKeyRef:
+          <<: *runtime-secret-key
+          key: POSTFIX_smtpd_helo_required
+    - name: POSTFIX_smtp_tls_loglevel
+      valueFrom:
+        secretKeyRef:
+          <<: *runtime-secret-key
+          key: POSTFIX_smtp_tls_loglevel
 
   serviceAccount:
     create: true

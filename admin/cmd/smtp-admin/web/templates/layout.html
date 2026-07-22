@@ -14,7 +14,7 @@
   <a class="brand" href="/">SMTP Relay</a>
   {{if .Authenticated}}
   <nav>
-    <a href="/queue">Queue</a>
+    <a href="/queue">Dashboard</a>
     <a href="/config">Configuration</a>
     <a href="/certificate">Certificate</a>
     <form method="post" action="/logout" class="inline-form">
@@ -29,7 +29,7 @@
 
 {{define "foot"}}
 </main>
-<footer>SMTP Relay {{appVersion}} · local administration interface · no telemetry or external assets</footer>
+<footer>SMTP Relay {{appVersion}}</footer>
 </body>
 </html>
 {{end}}

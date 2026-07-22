@@ -1,30 +1,175 @@
 {{define "config"}}
 {{template "head" .}}
-<section class="narrow">
-  <p class="eyebrow">Runtime settings</p>
-  <h1>Configuration</h1>
-  <p class="lede">Saving SMTP settings recreates the relay pod so Postfix can load the updated Secret. The interruption is normally brief.</p>
+<section class="config-page">
+  <div class="title-row">
+    <div>
+      <p class="eyebrow">Runtime settings</p>
+      <h1>Configuration</h1>
+      <p class="lede">Manage the relay from one place. Saving recreates the relay pod so Postfix can load the updated Secret; the interruption is normally brief.</p>
+    </div>
+  </div>
   {{template "alerts" .}}
-  <form method="post" action="/config" class="stack">
+  <form method="post" action="/config" class="config-form">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
-    {{template "smtp_fields" .}}
-    <fieldset>
-      <legend>Change administrator password</legend>
-      <p class="muted">Leave both fields blank to keep the current password.</p>
-      <div class="grid two">
-        <label>New password
-          <input type="password" name="new_admin_password" minlength="12" maxlength="256" autocomplete="new-password">
+
+    <div class="config-grid">
+      <fieldset class="config-card">
+        <legend>Server identity</legend>
+        <p class="config-description">How this relay identifies itself and formats its local logs.</p>
+        <label>Postfix hostname
+          <input name="hostname" value="{{.Config.Hostname}}" required autocomplete="off" placeholder="smtp.example.com">
         </label>
-        <label>Confirm new password
-          <input type="password" name="new_admin_password_confirm" minlength="12" maxlength="256" autocomplete="new-password">
+        <div class="grid two">
+          <label>Time zone
+            <input name="timezone" value="{{.Config.Timezone}}" required autocomplete="off" placeholder="America/New_York">
+          </label>
+          <label>Container log format
+            <select name="log_format">
+              <option value="json" {{if eq .Config.LogFormat "json"}}selected{{end}}>JSON</option>
+              <option value="plain" {{if eq .Config.LogFormat "plain"}}selected{{end}}>Plain text</option>
+            </select>
+          </label>
+        </div>
+      </fieldset>
+
+      <fieldset class="config-card">
+        <legend>Amazon SES relay</legend>
+        <p class="config-description">Credentials and transport security for the upstream SMTP handoff.</p>
+        <label>Relay host
+          <input name="relay_host" value="{{.Config.RelayHost}}" required autocomplete="off" placeholder="[email-smtp.us-east-1.amazonaws.com]:587">
         </label>
-      </div>
-    </fieldset>
-    <div class="actions">
+        <div class="grid two">
+          <label>SES SMTP username
+            <input name="relay_username" value="{{.Config.RelayUsername}}" required autocomplete="off" spellcheck="false">
+          </label>
+          <label>SES SMTP password
+            <input type="password" name="relay_password" autocomplete="new-password">
+            <small>Leave blank to keep the current password.</small>
+          </label>
+        </div>
+        <label>TLS security level
+          <select name="tls_security_level">
+            <option value="encrypt" {{if eq .Config.TLSSecurityLevel "encrypt"}}selected{{end}}>Require encryption</option>
+            <option value="may" {{if eq .Config.TLSSecurityLevel "may"}}selected{{end}}>Use TLS when available</option>
+          </select>
+        </label>
+      </fieldset>
+
+      <fieldset class="config-card config-wide">
+        <legend>Relay authorization</legend>
+        <p class="config-description">Define which local clients and sender domains are allowed to use this relay.</p>
+        <div class="grid two">
+          <label>Allowed sender domains
+            <textarea name="allowed_sender_domains" rows="3" required spellcheck="false">{{.Config.AllowedSenderDomains}}</textarea>
+            <small>Space-separated domains. Only these From domains may relay.</small>
+          </label>
+          <label>Trusted client networks
+            <textarea name="my_networks" rows="3" required spellcheck="false">{{.Config.MyNetworks}}</textarea>
+            <small>Private or loopback CIDRs only, separated by spaces.</small>
+          </label>
+        </div>
+      </fieldset>
+
+      <fieldset class="config-card">
+        <legend>Delivery limits</legend>
+        <p class="config-description">Optional caps for message and recipient size. Blank values use Postfix defaults.</p>
+        <div class="grid two">
+          <label><span>Message size limit <span class="optional-label">Optional</span></span>
+            <input type="number" min="0" name="message_size_limit" value="{{.Config.MessageSizeLimit}}" inputmode="numeric" placeholder="Bytes">
+            <small>Maximum accepted message size in bytes.</small>
+          </label>
+          <label><span>Recipients per message <span class="optional-label">Optional</span></span>
+            <input type="number" min="1" name="recipient_limit" value="{{.Config.RecipientLimit}}" inputmode="numeric">
+            <small>Maximum RCPT TO commands per message.</small>
+          </label>
+        </div>
+      </fieldset>
+
+      <fieldset class="config-card">
+        <legend>Client controls</legend>
+        <p class="config-description">Optional safeguards for SMTP clients. Blank values retain Postfix defaults.</p>
+        <div class="grid three">
+          <label><span>Concurrent connections <span class="optional-label">Optional</span></span>
+            <input type="number" min="0" name="client_connection_limit" value="{{.Config.ClientConnectionLimit}}" inputmode="numeric">
+          </label>
+          <label><span>Connection rate <span class="optional-label">Optional</span></span>
+            <input type="number" min="0" name="client_connection_rate" value="{{.Config.ClientConnectionRate}}" inputmode="numeric">
+          </label>
+          <label><span>Message rate <span class="optional-label">Optional</span></span>
+            <input type="number" min="0" name="client_message_rate" value="{{.Config.ClientMessageRate}}" inputmode="numeric">
+          </label>
+        </div>
+      </fieldset>
+
+      <fieldset class="config-card">
+        <legend>Queue and retry behavior</legend>
+        <p class="config-description">Optional Postfix durations such as <code>30m</code>, <code>5d</code>, or <code>1w</code>.</p>
+        <div class="grid three">
+          <label><span>Maximum queue lifetime <span class="optional-label">Optional</span></span>
+            <input name="maximal_queue_lifetime" value="{{.Config.MaximalQueueLifetime}}" autocomplete="off" placeholder="5d">
+          </label>
+          <label><span>Bounce queue lifetime <span class="optional-label">Optional</span></span>
+            <input name="bounce_queue_lifetime" value="{{.Config.BounceQueueLifetime}}" autocomplete="off" placeholder="5d">
+          </label>
+          <label><span>Delay warning time <span class="optional-label">Optional</span></span>
+            <input name="delay_warning_time" value="{{.Config.DelayWarningTime}}" autocomplete="off" placeholder="0h">
+          </label>
+        </div>
+      </fieldset>
+
+      <fieldset class="config-card">
+        <legend>SMTP protocol and diagnostics</legend>
+        <p class="config-description">Compatibility and troubleshooting controls. Blank values use Postfix defaults.</p>
+        <div class="grid two">
+          <label><span>Require HELO/EHLO <span class="optional-label">Optional</span></span>
+            <select name="helo_required">
+              <option value="" {{if eq .Config.HELORequired ""}}selected{{end}}>Use Postfix default</option>
+              <option value="yes" {{if eq .Config.HELORequired "yes"}}selected{{end}}>Yes</option>
+              <option value="no" {{if eq .Config.HELORequired "no"}}selected{{end}}>No</option>
+            </select>
+          </label>
+          <label><span>Outbound TLS log level <span class="optional-label">Optional</span></span>
+            <select name="tls_log_level">
+              <option value="" {{if eq .Config.TLSLogLevel ""}}selected{{end}}>Use Postfix default</option>
+              <option value="0" {{if eq .Config.TLSLogLevel "0"}}selected{{end}}>0 — Disabled</option>
+              <option value="1" {{if eq .Config.TLSLogLevel "1"}}selected{{end}}>1 — Summary</option>
+              <option value="2" {{if eq .Config.TLSLogLevel "2"}}selected{{end}}>2 — Verbose</option>
+              <option value="3" {{if eq .Config.TLSLogLevel "3"}}selected{{end}}>3 — Connection details</option>
+              <option value="4" {{if eq .Config.TLSLogLevel "4"}}selected{{end}}>4 — Maximum detail</option>
+            </select>
+          </label>
+        </div>
+      </fieldset>
+
+      <details class="config-card config-wide advanced-card">
+        <summary>Advanced relay policy</summary>
+        <div class="details-body">
+          <p class="config-description">Edit the raw Postfix recipient restriction chain. Incorrect values can prevent relaying.</p>
+          <label>Recipient restrictions
+            <input name="recipient_restrictions" value="{{.Config.RecipientRestrictions}}" required spellcheck="false">
+          </label>
+        </div>
+      </details>
+
+      <fieldset class="config-card config-wide">
+        <legend>Administrator password</legend>
+        <p class="config-description">Leave both fields blank to keep the current password.</p>
+        <div class="grid two">
+          <label>New password
+            <input type="password" name="new_admin_password" minlength="12" maxlength="256" autocomplete="new-password">
+          </label>
+          <label>Confirm new password
+            <input type="password" name="new_admin_password_confirm" minlength="12" maxlength="256" autocomplete="new-password">
+          </label>
+        </div>
+      </fieldset>
+    </div>
+
+    <div class="config-save-bar">
+      <span>Changes are stored in the Kubernetes Secret and applied by recreating the relay pod.</span>
       <button class="primary" type="submit">Save configuration</button>
     </div>
   </form>
 </section>
 {{template "foot" .}}
 {{end}}
-

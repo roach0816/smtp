@@ -72,6 +72,77 @@ func TestSecretDataPreservesPassword(t *testing.T) {
 	}
 }
 
+func TestOptionalPostfixSettingsRoundTrip(t *testing.T) {
+	form := url.Values{
+		"timezone":                {"America/New_York"},
+		"hostname":                {"smtp2.roach3s.com"},
+		"relay_host":              {"[email-smtp.us-east-1.amazonaws.com]:587"},
+		"relay_username":          {"ses-user"},
+		"allowed_sender_domains":  {"roach3s.com"},
+		"my_networks":             {"10.10.0.0/24"},
+		"recipient_restrictions":  {"permit_mynetworks,reject_unauth_destination"},
+		"tls_security_level":      {"encrypt"},
+		"log_format":              {"json"},
+		"message_size_limit":      {"26214400"},
+		"recipient_limit":         {"75"},
+		"client_connection_limit": {"20"},
+		"client_connection_rate":  {"30"},
+		"client_message_rate":     {"100"},
+		"maximal_queue_lifetime":  {"3d"},
+		"bounce_queue_lifetime":   {"2d"},
+		"delay_warning_time":      {"4h"},
+		"helo_required":           {"yes"},
+		"tls_log_level":           {"1"},
+	}
+	request := httptest.NewRequest(http.MethodPost, "/config", strings.NewReader(form.Encode()))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if err := request.ParseForm(); err != nil {
+		t.Fatal(err)
+	}
+	config := configFromForm(request)
+	if err := validateConfig(config, false); err != nil {
+		t.Fatalf("optional settings were rejected: %v", err)
+	}
+	data := config.secretData(map[string][]byte{"RELAYHOST_PASSWORD": []byte("existing-password")})
+	roundTrip := configFromSecret(data)
+	if roundTrip.MessageSizeLimit != "26214400" || roundTrip.ClientMessageRate != "100" || roundTrip.MaximalQueueLifetime != "3d" || roundTrip.HELORequired != "yes" || roundTrip.TLSLogLevel != "1" {
+		t.Fatalf("optional settings did not round trip: %#v", roundTrip)
+	}
+
+	defaults := defaultConfig().secretData(nil)
+	for _, key := range []string{"POSTFIX_message_size_limit", "POSTFIX_smtpd_recipient_limit", "POSTFIX_maximal_queue_lifetime", "POSTFIX_smtpd_helo_required", "POSTFIX_smtp_tls_loglevel"} {
+		if _, exists := defaults[key]; exists {
+			t.Fatalf("unset optional setting %s was written to the Secret", key)
+		}
+	}
+}
+
+func TestValidateOptionalPostfixSettings(t *testing.T) {
+	base := defaultConfig()
+	base.RelayUsername = "ses-user"
+	base.RelayPassword = "ses-password"
+	tests := []struct {
+		name   string
+		mutate func(*smtpConfig)
+	}{
+		{"message size", func(config *smtpConfig) { config.MessageSizeLimit = "large" }},
+		{"recipient limit", func(config *smtpConfig) { config.RecipientLimit = "0" }},
+		{"connection limit", func(config *smtpConfig) { config.ClientConnectionLimit = "-1" }},
+		{"queue lifetime", func(config *smtpConfig) { config.MaximalQueueLifetime = "five days" }},
+		{"helo", func(config *smtpConfig) { config.HELORequired = "sometimes" }},
+		{"tls log", func(config *smtpConfig) { config.TLSLogLevel = "5" }},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			config := base
+			test.mutate(&config)
+			if err := validateConfig(config, true); err == nil {
+				t.Fatal("invalid optional setting was accepted")
+			}
+		})
+	}
+}
+
 func TestValidSetupCSRF(t *testing.T) {
 	token := strings.Repeat("a", 48)
 	request := func(value string) *http.Request {
@@ -173,6 +244,17 @@ func TestCollectMailStatistics(t *testing.T) {
 	if got.LatestIssue.Category != "Upstream authentication failure" || !got.LatestIssue.OccurredAt.Equal(now.Add(-5*time.Minute)) {
 		t.Fatalf("latest issue = %#v", got.LatestIssue)
 	}
+	if len(got.HourlyActivity) != 24 {
+		t.Fatalf("hourly activity buckets = %d, want 24", len(got.HourlyActivity))
+	}
+	var delivered, issues int
+	for _, bucket := range got.HourlyActivity {
+		delivered += bucket.Delivered
+		issues += bucket.Issues
+	}
+	if delivered != 4 || issues != 6 {
+		t.Fatalf("hourly activity totals = %d delivered, %d issues", delivered, issues)
+	}
 }
 
 func TestMailIssueClassificationIsPrivacySafe(t *testing.T) {
@@ -212,12 +294,30 @@ func TestMissingMailLogsProduceEmptyStatistics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if statistics != (mailStatistics{}) {
-		t.Fatalf("missing logs produced statistics: %#v", statistics)
+	if statistics.Accepted24h != 0 || statistics.Delivered24h != 0 || len(statistics.HourlyActivity) != 24 {
+		t.Fatalf("missing logs produced unexpected statistics: %#v", statistics)
 	}
 	view := buildMailStatisticsView(now, statistics)
 	if view.P95DeliveryDelay != "No data" || view.LastSuccessfulRelay != "Never" || view.LatestIssueCategory != "No issues observed" {
 		t.Fatalf("unexpected empty statistics view: %#v", view)
+	}
+}
+
+func TestActivityChartView(t *testing.T) {
+	now := time.Date(2026, time.July, 21, 15, 0, 0, 0, time.UTC)
+	activity := buildHourlyActivity(now,
+		map[string]time.Time{"A": now.Add(-23*time.Hour - 59*time.Minute), "B": now},
+		[]time.Time{now.Add(-2 * time.Hour), now.Add(-2 * time.Hour)},
+	)
+	view := buildActivityChartView(activity)
+	if view.Empty || view.Maximum != 2 || len(view.Buckets) != 24 {
+		t.Fatalf("activity chart view = %#v", view)
+	}
+	if view.Buckets[0].DeliveredH == 0 || view.Buckets[23].DeliveredH == 0 || view.Buckets[22].IssuesH != 140 {
+		t.Fatalf("unexpected chart geometry: first=%#v current=%#v issue=%#v", view.Buckets[0], view.Buckets[23], view.Buckets[22])
+	}
+	if empty := buildActivityChartView(make([]mailActivityBucket, 24)); !empty.Empty || empty.Maximum != 1 {
+		t.Fatalf("empty activity chart = %#v", empty)
 	}
 }
 
@@ -260,7 +360,7 @@ func TestSummarizeQueue(t *testing.T) {
 
 func TestTemplatesRender(t *testing.T) {
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.9.0-test" },
+		"appVersion":    func() string { return "0.10.0-test" },
 		"formatTime":    func(int64) string { return "now" },
 		"formatBytes":   formatBytes,
 		"recipientList": func([]queueRecipient) string { return "recipient@example.com" },
@@ -284,6 +384,56 @@ func TestTemplatesRender(t *testing.T) {
 	}
 	if favicon, err := webFiles.ReadFile("web/static/favicon.svg"); err != nil || !bytes.Contains(favicon, []byte("<svg")) {
 		t.Fatalf("embedded favicon is unavailable or invalid: %v", err)
+	}
+}
+
+func TestDashboardConfigurationAndCertificatePresentation(t *testing.T) {
+	funcs := template.FuncMap{
+		"appVersion":    func() string { return "0.10.0-test" },
+		"formatTime":    func(int64) string { return "now" },
+		"formatBytes":   formatBytes,
+		"recipientList": func([]queueRecipient) string { return "recipient@example.com" },
+		"delayReason":   func([]queueRecipient) string { return "" },
+	}
+	templates, err := template.New("pages").Funcs(funcs).ParseFS(webFiles, "web/templates/*.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	render := func(name string, data pageData) string {
+		t.Helper()
+		var output bytes.Buffer
+		if err := templates.ExecuteTemplate(&output, name, data); err != nil {
+			t.Fatalf("render %s: %v", name, err)
+		}
+		return output.String()
+	}
+
+	dashboard := render("queue", pageData{Title: "Dashboard", ActivityChart: buildActivityChartView(make([]mailActivityBucket, 24))})
+	if !strings.Contains(dashboard, "Last 24 hours") || !strings.Contains(dashboard, `class="activity-chart"`) || !strings.Contains(dashboard, "Queue information") {
+		t.Fatal("dashboard omitted the chart or queue information layout")
+	}
+	if strings.Contains(dashboard, "HTTPS certificate") || strings.Contains(dashboard, "Certificate status is unavailable") {
+		t.Fatal("dashboard still renders certificate status")
+	}
+	if strings.Contains(dashboard, "no telemetry or external assets") || !strings.Contains(dashboard, "SMTP Relay 0.10.0-test</footer>") {
+		t.Fatal("footer was not simplified")
+	}
+
+	configuration := render("config", pageData{Title: "Configuration", Config: defaultConfig(), Configured: true})
+	if !strings.Contains(configuration, "Queue and retry behavior") || !strings.Contains(configuration, "SMTP protocol and diagnostics") {
+		t.Fatal("configuration groups are missing")
+	}
+	if !strings.Contains(configuration, `name="message_size_limit" value=""`) || !strings.Contains(configuration, `<option value="" selected>Use Postfix default</option>`) {
+		t.Fatal("optional Postfix values were unexpectedly pre-filled")
+	}
+
+	idle := render("certificate", pageData{Title: "Certificate", CertificateProgress: certificateProgressView{Visible: true, Steps: []certificateProgressStep{{Name: "Certificate ready"}}}})
+	if !strings.Contains(idle, `class="issuance-card" >`) || strings.Contains(idle, `class="issuance-card" open`) || !strings.Contains(idle, "Show details") {
+		t.Fatal("idle certificate progress should render collapsed and expandable")
+	}
+	active := render("certificate", pageData{Title: "Certificate", CertificateProgress: certificateProgressView{Visible: true, InProgress: true, Steps: []certificateProgressStep{{Name: "Certificate ready"}}}})
+	if !strings.Contains(active, `class="issuance-card" open`) || !strings.Contains(active, "Refreshing every 5 seconds") {
+		t.Fatal("active certificate progress should render expanded")
 	}
 }
 
@@ -564,7 +714,7 @@ func TestWriteUIPreview(t *testing.T) {
 		t.Skip("SMTP_ADMIN_PREVIEW_DIR is not set")
 	}
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.9.0-preview" },
+		"appVersion":    func() string { return "0.10.0-preview" },
 		"formatTime":    func(int64) string { return "2026-07-21 09:45 EDT" },
 		"formatBytes":   formatBytes,
 		"recipientList": func(recipients []queueRecipient) string { return recipients[0].Address },
@@ -587,8 +737,15 @@ func TestWriteUIPreview(t *testing.T) {
 		name string
 		data pageData
 	}{
-		"index.html":  {name: "setup", data: pageData{Title: "First-run setup", CSRF: "preview", Config: defaultConfig()}},
-		"config.html": {name: "config", data: pageData{Title: "Configuration", CSRF: "preview", Config: defaultConfig(), Configured: true, Authenticated: true}},
+		"index.html": {name: "setup", data: pageData{Title: "First-run setup", CSRF: "preview", Config: defaultConfig()}},
+		"config.html": {name: "config", data: pageData{Title: "Configuration", CSRF: "preview", Config: func() smtpConfig {
+			config := defaultConfig()
+			config.MessageSizeLimit = "26214400"
+			config.RecipientLimit = "100"
+			config.MaximalQueueLifetime = "5d"
+			config.HELORequired = "yes"
+			return config
+		}(), Configured: true, Authenticated: true}},
 		"certificate.html": {name: "certificate", data: pageData{Title: "HTTPS certificate", CSRF: "preview", Authenticated: true,
 			Certificate:         certificateView{State: "Ready", StateClass: "status-ready", Mode: "Managed by cert-manager", DNSNames: "smtp2.roach3s.com", Issuer: "ClusterIssuer letsencrypt-production", Expires: "Oct 18, 2026 at 10:00 AM EDT", RenewalTime: "Sep 18, 2026 at 10:00 AM EDT", Managed: true, CanRenew: true, CanRemove: true},
 			CertificateConfig:   certificateConfig{DNSName: "smtp2.roach3s.com", IssuerName: "letsencrypt-production", IssuerKind: "ClusterIssuer"},
@@ -597,10 +754,17 @@ func TestWriteUIPreview(t *testing.T) {
 			CertificateProgress: previewProgress,
 		}},
 		"queue.html": {name: "queue", data: pageData{
-			Title: "Mail queue", CSRF: "preview", Authenticated: true, QueueCount: 2, QueueBytes: 14336, Deferred: 1, Held: 0, OldestQueued: "20m 0s",
-			MailStats:    mailStatisticsView{Accepted24h: 31, Delivered1h: 6, Delivered24h: 27, Bounced24h: 1, Rejected24h: 2, DeferredAttempts24h: 3, P95DeliveryDelay: "1.8 s", LastSuccessfulRelay: "2026-07-21 09:44:12 EDT", LatestIssueCategory: "Upstream connection failure", LatestIssueTime: "2026-07-21 08:52:03 EDT", UpdatedAt: "2026-07-21 09:45:00 EDT"},
+			Title: "Dashboard", CSRF: "preview", Authenticated: true, QueueCount: 2, QueueBytes: 14336, Deferred: 1, Held: 0, OldestQueued: "20m 0s",
+			MailStats: mailStatisticsView{Accepted24h: 31, Delivered1h: 6, Delivered24h: 27, Bounced24h: 1, Rejected24h: 2, DeferredAttempts24h: 3, P95DeliveryDelay: "1.8 s", LastSuccessfulRelay: "2026-07-21 09:44:12 EDT", LatestIssueCategory: "Upstream connection failure", LatestIssueTime: "2026-07-21 08:52:03 EDT", UpdatedAt: "2026-07-21 09:45:00 EDT"},
+			ActivityChart: buildActivityChartView([]mailActivityBucket{
+				{Start: time.Date(2026, 7, 20, 10, 0, 0, 0, time.Local), Delivered: 1}, {Start: time.Date(2026, 7, 20, 11, 0, 0, 0, time.Local), Delivered: 3},
+				{Start: time.Date(2026, 7, 20, 12, 0, 0, 0, time.Local), Delivered: 7, Issues: 1}, {Start: time.Date(2026, 7, 20, 13, 0, 0, 0, time.Local), Delivered: 2},
+				{Start: time.Date(2026, 7, 20, 14, 0, 0, 0, time.Local), Delivered: 5}, {Start: time.Date(2026, 7, 20, 15, 0, 0, 0, time.Local), Delivered: 4, Issues: 2},
+				{Start: time.Date(2026, 7, 20, 16, 0, 0, 0, time.Local), Delivered: 8}, {Start: time.Date(2026, 7, 20, 17, 0, 0, 0, time.Local), Delivered: 6},
+				{Start: time.Date(2026, 7, 20, 18, 0, 0, 0, time.Local), Delivered: 9}, {Start: time.Date(2026, 7, 20, 19, 0, 0, 0, time.Local), Delivered: 3, Issues: 1},
+				{Start: time.Date(2026, 7, 20, 20, 0, 0, 0, time.Local), Delivered: 2}, {Start: time.Date(2026, 7, 20, 21, 0, 0, 0, time.Local), Delivered: 1},
+			}),
 			SMTPHostname: "smtp.roach3s.com", SMTPAddress: "10.10.0.33", SMTPPort: 25,
-			Certificate: certificateView{State: "Ready", StateClass: "status-ready", Mode: "Managed by cert-manager", DNSNames: "smtp2.roach3s.com", Issuer: "ClusterIssuer letsencrypt-production", Expires: "Oct 18, 2026 at 10:00 AM EDT", RenewalTime: "Sep 18, 2026 at 10:00 AM EDT", Managed: true, CanRenew: true, CanRemove: true},
 			Queue: []queueMessage{
 				{QueueName: "active", QueueID: "A31F42C900", ArrivalTime: time.Now().Unix(), MessageSize: 4096, Sender: "alerts@roach3s.com", Recipients: []queueRecipient{{Address: "admin@example.com"}}},
 				{QueueName: "deferred", QueueID: "B84719D122", ArrivalTime: time.Now().Add(-20 * time.Minute).Unix(), MessageSize: 10240, Sender: "system@colinroach.com", Recipients: []queueRecipient{{Address: "recipient@example.net", DelayReason: "Connection timed out while contacting the upstream relay."}}},

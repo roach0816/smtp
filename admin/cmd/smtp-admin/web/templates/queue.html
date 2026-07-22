@@ -1,10 +1,11 @@
 {{define "queue"}}
 {{template "head" .}}
 <section>
-  <div class="title-row">
+  <div class="title-row dashboard-title">
     <div>
-      <p class="eyebrow">Postfix</p>
-      <h1>Mail queue</h1>
+      <p class="eyebrow">Postfix relay</p>
+      <h1>Dashboard</h1>
+      <p class="lede">A clear view of current queue pressure and the last 24 hours of relay activity.</p>
     </div>
     <div class="page-actions">
       <a class="button" href="/queue">Refresh statistics</a>
@@ -18,52 +19,64 @@
   {{if .QueueError}}<div class="alert warning" role="status">{{.QueueError}}</div>{{end}}
   {{if .StatsError}}<div class="alert warning" role="status">Mail statistics are unavailable: {{.StatsError}}</div>{{end}}
   {{if .EndpointError}}<div class="alert warning" role="status">SMTP endpoint information is unavailable: {{.EndpointError}}</div>{{end}}
-  {{if .CertificateError}}<div class="alert warning" role="status">Certificate status is unavailable: {{.CertificateError}}</div>{{end}}
 
-  <div class="dashboard-section">
-    <div class="section-heading">
-      <div><p class="eyebrow">Current state</p><h2>Queue now</h2></div>
-    </div>
-    <div class="stats">
-      <article><strong>{{.QueueCount}}</strong><span>Messages</span></article>
-      <article><strong>{{formatBytes .QueueBytes}}</strong><span>Queued data</span></article>
-      <article><strong>{{.Deferred}}</strong><span>Deferred</span></article>
-      <article><strong>{{.Held}}</strong><span>Held</span></article>
-      <article><strong>{{.OldestQueued}}</strong><span>Oldest message</span></article>
-    </div>
+  <div class="overview-stats" aria-label="Relay overview">
+    <article class="metric-card featured"><span>Delivered (24h)</span><strong>{{.MailStats.Delivered24h}}</strong><small>Successfully handed to SES</small></article>
+    <article class="metric-card"><span>Queued now</span><strong>{{.QueueCount}}</strong><small>{{formatBytes .QueueBytes}} waiting</small></article>
+    <article class="metric-card"><span>Deferred now</span><strong>{{.Deferred}}</strong><small>Messages awaiting another attempt</small></article>
+    <article class="metric-card"><span>p95 SES handoff</span><strong>{{.MailStats.P95DeliveryDelay}}</strong><small>Successful recipient deliveries</small></article>
   </div>
 
-  <div class="dashboard-section">
-    <div class="section-heading">
-      <div><p class="eyebrow">Rolling activity</p><h2>Mail statistics</h2></div>
-      <small>Updated {{.MailStats.UpdatedAt}}</small>
-    </div>
-    <div class="stats activity-stats">
-      <article title="Unique non-empty queue IDs observed by Postfix qmgr"><strong>{{.MailStats.Accepted24h}}</strong><span>Accepted (24h)</span></article>
-      <article title="Unique messages successfully handed to the configured upstream relay"><strong>{{.MailStats.Delivered1h}}</strong><span>Delivered (1h)</span></article>
-      <article title="Unique messages successfully handed to the configured upstream relay"><strong>{{.MailStats.Delivered24h}}</strong><span>Delivered (24h)</span></article>
-      <article title="Unique queue IDs with a permanent delivery failure"><strong>{{.MailStats.Bounced24h}}</strong><span>Bounced (24h)</span></article>
-      <article title="Individual SMTP commands rejected before a message was queued"><strong>{{.MailStats.Rejected24h}}</strong><span>Rejected events (24h)</span></article>
-      <article title="Individual temporary delivery failures, including retries and multiple recipients"><strong>{{.MailStats.DeferredAttempts24h}}</strong><span>Deferred attempts (24h)</span></article>
-      <article title="Nearest-rank 95th percentile of successful recipient handoff delay"><strong>{{.MailStats.P95DeliveryDelay}}</strong><span>p95 SES handoff delay</span></article>
-    </div>
+  <div class="dashboard-main-grid">
+    <article class="activity-chart-card">
+      <div class="card-heading">
+        <div><p class="eyebrow">Rolling activity</p><h2>Last 24 hours</h2></div>
+        <div class="chart-legend" aria-label="Chart legend"><span class="delivered">Delivered</span><span class="issues">Issues</span></div>
+      </div>
+      <div class="activity-chart-wrap">
+        <svg class="activity-chart" viewBox="0 0 720 205" role="img" aria-labelledby="activity-chart-title activity-chart-desc">
+          <title id="activity-chart-title">Hourly relay activity for the last 24 hours</title>
+          <desc id="activity-chart-desc">Delivered messages and delivery issue events grouped by hour.</desc>
+          <line x1="18" y1="170" x2="706" y2="170" class="chart-axis"></line>
+          {{range .ActivityChart.Buckets}}
+          <g>
+            <rect x="{{.X}}" y="{{.DeliveredY}}" width="8" height="{{.DeliveredH}}" rx="2" class="chart-delivered"><title>{{.Summary}}</title></rect>
+            <rect x="{{.IssuesX}}" y="{{.IssuesY}}" width="8" height="{{.IssuesH}}" rx="2" class="chart-issues"><title>{{.Summary}}</title></rect>
+            {{if .ShowLabel}}<text x="{{.X}}" y="194" class="chart-label">{{.Label}}</text>{{end}}
+          </g>
+          {{end}}
+        </svg>
+        {{if .ActivityChart.Empty}}<p class="chart-empty">No relay activity has been recorded in the last 24 hours.</p>{{end}}
+      </div>
+      <div class="chart-footer"><span>Issues combine deferred attempts, bounces, and rejected submissions.</span><span>Updated {{.MailStats.UpdatedAt}}</span></div>
+    </article>
+
+    <article class="relay-health-card">
+      <div>
+        <p class="eyebrow">Relay health</p>
+        <h2>Recent outcomes</h2>
+        <p class="muted">Privacy-safe summaries derived locally from the Postfix delivery log.</p>
+      </div>
+      <dl class="relay-health-details">
+        <div><dt>Last successful relay</dt><dd>{{.MailStats.LastSuccessfulRelay}}</dd></div>
+        <div><dt>Latest issue</dt><dd>{{.MailStats.LatestIssueCategory}}</dd></div>
+        <div><dt>Issue observed</dt><dd>{{.MailStats.LatestIssueTime}}</dd></div>
+      </dl>
+    </article>
   </div>
 
-  <div class="relay-health-card">
-    <div>
-      <p class="eyebrow">Relay health</p>
-      <h2>Recent outcomes</h2>
-      <p class="muted">Privacy-safe summaries derived locally from the Postfix delivery log.</p>
-    </div>
-    <dl class="relay-health-details">
-      <div><dt>Last successful relay</dt><dd>{{.MailStats.LastSuccessfulRelay}}</dd></div>
-      <div><dt>Latest issue</dt><dd>{{.MailStats.LatestIssueCategory}}</dd></div>
-      <div><dt>Issue observed</dt><dd>{{.MailStats.LatestIssueTime}}</dd></div>
-    </dl>
+  <div class="detail-stats" aria-label="Detailed relay statistics">
+    <article title="Unique non-empty queue IDs observed by Postfix qmgr"><strong>{{.MailStats.Accepted24h}}</strong><span>Accepted <small>24h</small></span></article>
+    <article title="Unique messages successfully handed to the configured upstream relay"><strong>{{.MailStats.Delivered1h}}</strong><span>Delivered <small>1h</small></span></article>
+    <article title="Unique queue IDs with a permanent delivery failure"><strong>{{.MailStats.Bounced24h}}</strong><span>Bounced <small>24h</small></span></article>
+    <article title="Individual SMTP commands rejected before a message was queued"><strong>{{.MailStats.Rejected24h}}</strong><span>Rejected events <small>24h</small></span></article>
+    <article title="Individual temporary delivery failures, including retries and multiple recipients"><strong>{{.MailStats.DeferredAttempts24h}}</strong><span>Deferred attempts <small>24h</small></span></article>
+    <article><strong>{{.Held}}</strong><span>Held <small>now</small></span></article>
+    <article><strong>{{.OldestQueued}}</strong><span>Oldest message</span></article>
   </div>
 
   {{if .SMTPAddress}}
-  <div class="endpoint-card">
+  <article class="endpoint-card">
     <div>
       <p class="eyebrow">Internal DNS</p>
       <h2>SMTP endpoint</h2>
@@ -74,47 +87,13 @@
       <span aria-hidden="true">→</span>
       <code>{{.SMTPAddress}}{{if .SMTPPort}}:{{.SMTPPort}}{{end}}</code>
     </div>
-  </div>
+  </article>
   {{end}}
 
-  <div class="certificate-card">
-    <div class="certificate-heading">
-      <div>
-        <p class="eyebrow">HTTPS</p>
-        <h2>HTTPS certificate</h2>
-        <p class="muted">Status for the certificate served by the local admin interface.</p>
-      </div>
-      <span class="certificate-status {{.Certificate.StateClass}}">{{.Certificate.State}}</span>
-    </div>
-    <dl class="certificate-details">
-      <div><dt>Management</dt><dd>{{.Certificate.Mode}}</dd></div>
-      <div><dt>DNS names</dt><dd>{{if .Certificate.DNSNames}}{{.Certificate.DNSNames}}{{else}}Pending{{end}}</dd></div>
-      <div><dt>Issuer</dt><dd>{{if .Certificate.Issuer}}{{.Certificate.Issuer}}{{else}}Pending{{end}}</dd></div>
-      <div><dt>Expires</dt><dd>{{if .Certificate.Expires}}{{.Certificate.Expires}}{{else}}Pending{{end}}</dd></div>
-      {{if .Certificate.Managed}}<div><dt>Scheduled renewal</dt><dd>{{.Certificate.RenewalTime}}</dd></div>{{end}}
-      {{if .Certificate.Reason}}<div><dt>Reason</dt><dd>{{.Certificate.Reason}}</dd></div>{{end}}
-    </dl>
-    {{if .Certificate.Message}}<p class="certificate-message">{{.Certificate.Message}}</p>{{end}}
-    <div class="certificate-actions">
-      {{if .Certificate.CanRenew}}
-      <form method="post" action="/certificate/renew">
-        <input type="hidden" name="csrf" value="{{.CSRF}}">
-        <button class="needs-confirm" data-confirm="Request immediate re-issuance from cert-manager?" type="submit">Renew now</button>
-      </form>
-      {{end}}
-      {{if .Certificate.CanRemove}}
-      <form method="post" action="/certificate/remove">
-        <input type="hidden" name="csrf" value="{{.CSRF}}">
-        <button class="danger needs-confirm" data-confirm="Remove the issued certificate and restart with a browser-untrusted self-signed certificate?" type="submit">Remove certificate</button>
-      </form>
-      {{end}}
-      {{if .Certificate.Managed}}
-      <small>Renewal and removal are handled directly through cert-manager. No Git or Helm value change is required.</small>
-      {{end}}
-      <a class="button" href="/certificate">Configure certificate</a>
-    </div>
+  <div class="queue-section-heading">
+    <div><p class="eyebrow">Queue information</p><h2>Messages waiting for delivery</h2></div>
+    <div class="queue-summary"><span>{{.QueueCount}} messages</span><span>{{formatBytes .QueueBytes}}</span><span>{{.Deferred}} deferred</span></div>
   </div>
-
   {{if .Queue}}
   <div class="table-wrap">
     <table>
