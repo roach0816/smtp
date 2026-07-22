@@ -2,13 +2,14 @@
 
 This repository deploys a Postfix-to-Amazon-SES relay through Rancher
 Continuous Delivery (Fleet), together with a small local administration UI.
-The current application release is **0.8.0**.
+The current application release is **0.9.0**.
 The UI provides:
 
 1. A first-run configuration wizard and ongoing configuration editor.
 2. Postfix queue visibility and controls to flush, hold, release, requeue, or
    delete individual messages.
-3. cert-manager certificate configuration, status, renewal, and removal.
+3. Lightweight queue, delivery, rejection, delay, and relay-health statistics.
+4. cert-manager certificate configuration, status, renewal, and removal.
 
 No SMTP configuration, SES credential, or administrator password is committed
 to Git. The wizard stores runtime values in Kubernetes Secrets inside the
@@ -34,7 +35,7 @@ external identity provider, analytics, or telemetry.
 - Admin Service: `LoadBalancer`, HTTP/TCP 80 redirecting to HTTPS/TCP 443
 - Queue: 1 Gi persistent volume
 - Postfix image: `boky/postfix:5.1.0`, including native ARM64 support
-- Admin image: `ghcr.io/roach0816/smtp-admin:0.8.0`
+- Admin image: `ghcr.io/roach0816/smtp-admin:0.9.0`
 
 The pinned upstream Postfix chart is vendored at
 `deploy/smtp/charts/mail-5.1.0.tgz`. Rancher Fleet requires local Helm-chart
@@ -45,12 +46,12 @@ ranges to the actual LAN subnet in
 [`deploy/smtp/values.yaml`](deploy/smtp/values.yaml) when practical. Never
 port-forward either service from the public Internet.
 
-The SMTP Service uses `externalTrafficPolicy: Local` so Postfix sees each
+Both Services use `externalTrafficPolicy: Local`. This lets MetalLB safely
+share the VIP across ports 25, 80, and 443 and ensures Postfix sees each
 client's real LAN address when evaluating **Trusted client networks**. With
 the `Cluster` policy, K3s may replace that address with a node or pod-network
 address, which can cause an authorized client to receive `Client host
-rejected: Access denied`. The admin Service does not make authorization
-decisions from the client address and retains the `Cluster` policy.
+rejected: Access denied`.
 
 ## Secrets created by the interface
 
@@ -83,7 +84,7 @@ Pushing the `admin/` directory to `main` starts
 ARM64/AMD64 image to:
 
 ```text
-ghcr.io/roach0816/smtp-admin:0.8.0
+ghcr.io/roach0816/smtp-admin:0.9.0
 ```
 
 Before deploying, confirm the workflow completed and make the GHCR package
@@ -279,23 +280,27 @@ the root value. Run this before committing a release:
 ```
 
 The image workflow runs the same check and refuses to publish mismatched or
-malformed versions. Release `0.8.0` is a MINOR increment from `0.7.1`. It adds
-a live CertificateRequest, ACME Order, and DNS Challenge progress tracker with
-friendly bootstrap-certificate status and automatic refresh during issuance.
-It also preserves SMTP client source addresses so Postfix trusted-network
-checks use the originating LAN host rather than a K3s network address.
+malformed versions. Release `0.9.0` is a MINOR increment from `0.8.0`. It adds
+expanded queue and rolling mail statistics, privacy-safe relay-health details,
+and an embedded email favicon. It also aligns both shared-VIP Services on the
+`Local` traffic policy so Postfix trusted-network checks use the originating
+LAN host rather than a K3s network address.
 
 ## Operations
 
-The Queue page refreshes on request, supports message-level management, shows
-the number of unique messages successfully relayed in the preceding 24 hours,
-displays the live SMTP LoadBalancer address alongside the configured DNS
-hostname, and reports the HTTPS certificate lifecycle. SMTP and certificate
-application settings are managed in the web interface; only deployment
-plumbing such as images, ports, storage, and the MetalLB VIP remains in Git.
-A small rotating
-Postfix delivery log is kept on the existing queue volume, so the statistic
-needs no database or additional metrics container.
+The Queue page refreshes on request and supports message-level management. Its
+dashboard shows current queue depth, bytes, deferred and held messages, oldest
+message age, accepted/delivered/bounced/rejected activity, deferred attempts,
+p95 SES handoff delay, the last successful SES handoff, and a privacy-safe latest
+issue category. It also displays the live SMTP LoadBalancer address alongside
+the configured DNS hostname and reports the HTTPS certificate lifecycle.
+
+SMTP and certificate application settings are managed in the web interface;
+only deployment plumbing such as images, ports, storage, and the MetalLB VIP
+remains in Git. A small rotating Postfix delivery log is kept on the existing
+queue volume, so these statistics need no database or additional metrics
+container. “Delivered” means Postfix successfully handed a message to SES; it
+does not confirm final placement in the recipient's inbox.
 Equivalent CLI operations remain available:
 
 ```sh

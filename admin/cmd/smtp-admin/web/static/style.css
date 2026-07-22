@@ -56,10 +56,22 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 .alert.success { color: #155a42; background: #ebf8f1; border-color: #acd8c4; }
 .alert.warning { color: #704b09; background: #fff7e5; border-color: #e8ca89; }
 .title-row { display: flex; justify-content: space-between; align-items: end; gap: 20px; }
-.stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin: 24px 0; }
+.page-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.page-actions form { margin: 0; }
+.dashboard-section { margin: 24px 0; }
+.section-heading { display: flex; justify-content: space-between; align-items: end; gap: 20px; margin-bottom: 12px; }
+.section-heading h2, .section-heading p { margin-bottom: 0; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 14px; }
 .stats article { padding: 20px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
 .stats strong { display: block; font-size: 1.65rem; }
 .stats span { color: var(--muted); }
+.activity-stats { grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
+.relay-health-card { display: grid; grid-template-columns: minmax(220px, .8fr) minmax(0, 1.8fr); gap: 28px; margin: 0 0 24px; padding: 20px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+.relay-health-card h2, .relay-health-card p { margin-bottom: 0; }
+.relay-health-details { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin: 0; }
+.relay-health-details div { min-width: 0; padding: 12px; border-radius: 9px; background: #edf2ef; }
+.relay-health-details dt { color: var(--muted); font-size: .72rem; font-weight: 800; letter-spacing: .06em; text-transform: uppercase; }
+.relay-health-details dd { overflow-wrap: anywhere; margin: 5px 0 0; font-size: .9rem; font-weight: 650; }
 .endpoint-card { display: flex; justify-content: space-between; align-items: center; gap: 24px; margin: 0 0 24px; padding: 20px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
 .endpoint-card h2, .endpoint-card p { margin-bottom: 0; }
 .dns-mapping { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 12px 14px; border-radius: 9px; background: #edf2ef; }
@@ -112,8 +124,9 @@ footer { padding: 28px; color: var(--muted); text-align: center; font-size: .82r
   .site-header { align-items: flex-start; flex-direction: column; padding-top: 16px; padding-bottom: 16px; }
   nav { flex-wrap: wrap; gap: 14px; }
   .container { margin-top: 24px; }
-  .grid.two, .stats, .certificate-details { grid-template-columns: 1fr; }
+  .grid.two, .stats, .certificate-details, .relay-health-card, .relay-health-details { grid-template-columns: 1fr; }
   .title-row { align-items: flex-start; flex-direction: column; }
+  .section-heading { align-items: flex-start; flex-direction: column; }
   .endpoint-card { align-items: flex-start; flex-direction: column; }
   .certificate-heading { flex-direction: column; }
   .login-card { margin-top: 4vh; padding: 24px; }

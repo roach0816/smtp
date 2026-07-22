@@ -6,22 +6,60 @@
       <p class="eyebrow">Postfix</p>
       <h1>Mail queue</h1>
     </div>
-    <form method="post" action="/queue/flush">
-      <input type="hidden" name="csrf" value="{{.CSRF}}">
-      <button type="submit">Flush queue</button>
-    </form>
+    <div class="page-actions">
+      <a class="button" href="/queue">Refresh statistics</a>
+      <form method="post" action="/queue/flush">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <button type="submit">Flush queue</button>
+      </form>
+    </div>
   </div>
   {{template "alerts" .}}
   {{if .QueueError}}<div class="alert warning" role="status">{{.QueueError}}</div>{{end}}
-  {{if .StatsError}}<div class="alert warning" role="status">Processed-message statistics are unavailable: {{.StatsError}}</div>{{end}}
+  {{if .StatsError}}<div class="alert warning" role="status">Mail statistics are unavailable: {{.StatsError}}</div>{{end}}
   {{if .EndpointError}}<div class="alert warning" role="status">SMTP endpoint information is unavailable: {{.EndpointError}}</div>{{end}}
   {{if .CertificateError}}<div class="alert warning" role="status">Certificate status is unavailable: {{.CertificateError}}</div>{{end}}
 
-  <div class="stats">
-    <article><strong>{{.QueueCount}}</strong><span>Messages</span></article>
-    <article><strong>{{formatBytes .QueueBytes}}</strong><span>Queued data</span></article>
-    <article><strong>{{.Deferred}}</strong><span>Deferred</span></article>
-    <article title="Unique messages successfully relayed by Postfix"><strong>{{.Processed24h}}</strong><span>Processed (24h)</span></article>
+  <div class="dashboard-section">
+    <div class="section-heading">
+      <div><p class="eyebrow">Current state</p><h2>Queue now</h2></div>
+    </div>
+    <div class="stats">
+      <article><strong>{{.QueueCount}}</strong><span>Messages</span></article>
+      <article><strong>{{formatBytes .QueueBytes}}</strong><span>Queued data</span></article>
+      <article><strong>{{.Deferred}}</strong><span>Deferred</span></article>
+      <article><strong>{{.Held}}</strong><span>Held</span></article>
+      <article><strong>{{.OldestQueued}}</strong><span>Oldest message</span></article>
+    </div>
+  </div>
+
+  <div class="dashboard-section">
+    <div class="section-heading">
+      <div><p class="eyebrow">Rolling activity</p><h2>Mail statistics</h2></div>
+      <small>Updated {{.MailStats.UpdatedAt}}</small>
+    </div>
+    <div class="stats activity-stats">
+      <article title="Unique non-empty queue IDs observed by Postfix qmgr"><strong>{{.MailStats.Accepted24h}}</strong><span>Accepted (24h)</span></article>
+      <article title="Unique messages successfully handed to the configured upstream relay"><strong>{{.MailStats.Delivered1h}}</strong><span>Delivered (1h)</span></article>
+      <article title="Unique messages successfully handed to the configured upstream relay"><strong>{{.MailStats.Delivered24h}}</strong><span>Delivered (24h)</span></article>
+      <article title="Unique queue IDs with a permanent delivery failure"><strong>{{.MailStats.Bounced24h}}</strong><span>Bounced (24h)</span></article>
+      <article title="Individual SMTP commands rejected before a message was queued"><strong>{{.MailStats.Rejected24h}}</strong><span>Rejected events (24h)</span></article>
+      <article title="Individual temporary delivery failures, including retries and multiple recipients"><strong>{{.MailStats.DeferredAttempts24h}}</strong><span>Deferred attempts (24h)</span></article>
+      <article title="Nearest-rank 95th percentile of successful recipient handoff delay"><strong>{{.MailStats.P95DeliveryDelay}}</strong><span>p95 SES handoff delay</span></article>
+    </div>
+  </div>
+
+  <div class="relay-health-card">
+    <div>
+      <p class="eyebrow">Relay health</p>
+      <h2>Recent outcomes</h2>
+      <p class="muted">Privacy-safe summaries derived locally from the Postfix delivery log.</p>
+    </div>
+    <dl class="relay-health-details">
+      <div><dt>Last successful relay</dt><dd>{{.MailStats.LastSuccessfulRelay}}</dd></div>
+      <div><dt>Latest issue</dt><dd>{{.MailStats.LatestIssueCategory}}</dd></div>
+      <div><dt>Issue observed</dt><dd>{{.MailStats.LatestIssueTime}}</dd></div>
+    </dl>
   </div>
 
   {{if .SMTPAddress}}

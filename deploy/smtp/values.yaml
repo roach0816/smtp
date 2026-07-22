@@ -2,7 +2,7 @@ global:
   smtpAdmin:
     image:
       repository: ghcr.io/roach0816/smtp-admin
-      tag: "0.8.0"
+      tag: "0.9.0"
       pullPolicy: IfNotPresent
     listenAddress: ":8443"
     httpListenAddress: ":8080"
@@ -22,7 +22,9 @@ adminService:
   type: LoadBalancer
   port: 443
   httpPort: 80
-  externalTrafficPolicy: Cluster
+  # Match the SMTP Service policy so MetalLB can safely share one VIP across
+  # ports 25, 80, and 443 while preserving the originating client address.
+  externalTrafficPolicy: Local
   # These ranges are enforced at the LoadBalancer. Narrow them to the actual
   # LAN subnet when possible, and never port-forward this service publicly.
   loadBalancerSourceRanges:
@@ -167,8 +169,8 @@ mail:
         optional: true
 
   # Persist a compact plain-text delivery log beside the Postfix queue. The
-  # admin sidecar reads the current and last rotated files for its 24-hour
-  # processed-message count; no database or metrics exporter is required.
+  # admin sidecar streams the current and last rotated files for its rolling
+  # delivery statistics; no database or metrics exporter is required.
   extraVolumeMounts:
     - name: smtp-relay
       mountPath: /var/log/smtp-admin
@@ -194,6 +196,12 @@ mail:
       command:
         - /usr/local/bin/smtp-admin
       env:
+        - name: TZ
+          valueFrom:
+            secretKeyRef:
+              name: smtp-runtime-config
+              key: TZ
+              optional: true
         - name: LISTEN_ADDRESS
           value: {{ .Values.global.smtpAdmin.listenAddress | quote }}
         - name: HTTP_LISTEN_ADDRESS

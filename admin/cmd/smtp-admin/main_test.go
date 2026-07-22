@@ -105,24 +105,47 @@ func TestHTTPSRedirect(t *testing.T) {
 	}
 }
 
-func TestCountProcessedMessages(t *testing.T) {
+func TestCollectMailStatistics(t *testing.T) {
 	now := time.Date(2026, time.July, 21, 15, 0, 0, 0, time.UTC)
-	line := func(timestamp time.Time, service, queueID, status string) string {
-		return timestamp.Format(time.RFC3339Nano) + " smtp postfix/" + service + "[42]: " + queueID + ": to=<recipient@example.com>, status=" + status + "\n"
+	line := func(timestamp time.Time, message string) string {
+		return timestamp.Format(time.RFC3339Nano) + " smtp " + message + "\n"
+	}
+	accepted := func(timestamp time.Time, queueID, sender string) string {
+		return line(timestamp, "postfix/qmgr[41]: "+queueID+": from=<"+sender+">, size=1234, nrcpt=1 (queue active)")
+	}
+	delivery := func(timestamp time.Time, queueID, status, delay, reason string) string {
+		return line(timestamp, "postfix/smtp[42]: "+queueID+": to=<private@example.com>, relay=email-smtp.example[192.0.2.45]:587, delay="+delay+", dsn=2.0.0, status="+status+" ("+reason+")")
+	}
+	rejection := func(timestamp time.Time, reason string) string {
+		return line(timestamp, "postfix/smtpd[43]: NOQUEUE: reject: RCPT from unknown[192.0.2.45]: 554 5.7.1 "+reason+"; from=<private@example.com>, to=<secret@example.net>")
 	}
 	directory := t.TempDir()
 	current := filepath.Join(directory, "mail.log")
 	rotated := current + ".1"
 	currentLog := strings.Join([]string{
-		line(now.Add(-time.Hour), "smtp", "A31F42C900", "sent"),
-		line(now.Add(-30*time.Minute), "smtp", "A31F42C900", "sent"), // second recipient, same message
-		line(now.Add(-2*time.Hour), "lmtp", "B84719D122", "sent"),
-		line(now.Add(-3*time.Hour), "smtp", "C94719D133", "deferred"),
+		accepted(now.Add(-40*time.Minute), "A31F42C900", "alerts@example.com"),
+		accepted(now.Add(-3*time.Hour), "B84719D122", "monitor@example.com"),
+		accepted(now.Add(-4*time.Hour), "C94719D133", "system@example.com"),
+		accepted(now.Add(-5*time.Hour), "D94719D144", "system@example.com"),
+		accepted(now.Add(-10*time.Minute), "EMPTY19D155", ""), // Postfix-generated DSN, not a submission
+		delivery(now.Add(-30*time.Minute), "A31F42C900", "sent", "0.2", "250 Ok"),
+		delivery(now.Add(-20*time.Minute), "A31F42C900", "sent", "0.4", "250 Ok"), // second recipient, same message
+		delivery(now.Add(-time.Hour), "D94719D144", "sent", "1.0", "250 Ok"),      // included at 1h boundary
+		delivery(now.Add(-2*time.Hour), "B84719D122", "sent", "4.0", "250 Ok"),
+		delivery(now.Add(-3*time.Hour), "C94719D133", "bounced", "2.0", "recipient address rejected"),
+		delivery(now.Add(-2*time.Hour), "C94719D133", "bounced", "2.2", "second recipient rejected"),
+		delivery(now.Add(-90*time.Minute), "E94719D166", "deferred", "3.0", "Connection timed out"),
+		delivery(now.Add(-5*time.Minute), "E94719D166", "deferred", "3.5", "SASL authentication failed for secret-user"),
+		rejection(now.Add(-2*time.Hour), "Sender address rejected: Access denied"),
+		rejection(now.Add(-time.Hour), "Client host rejected: Access denied"),
 		"not a structured log line\n",
 	}, "")
 	rotatedLog := strings.Join([]string{
-		line(now.Add(-23*time.Hour), "smtp", "A31F42C900", "sent"), // duplicate across rotation
-		line(now.Add(-25*time.Hour), "smtp", "D94719D144", "sent"), // outside the window
+		accepted(now.Add(-23*time.Hour), "A31F42C900", "alerts@example.com"), // duplicate across rotation
+		accepted(now.Add(-24*time.Hour), "F94719D177", "boundary@example.com"),
+		delivery(now.Add(-24*time.Hour), "F94719D177", "sent", "8.0", "250 Ok"),
+		accepted(now.Add(-25*time.Hour), "G94719D188", "old@example.com"),
+		delivery(now.Add(-25*time.Hour), "G94719D188", "sent", "30.0", "outside window"),
 	}, "")
 	if err := os.WriteFile(current, []byte(currentLog), 0o600); err != nil {
 		t.Fatal(err)
@@ -131,18 +154,113 @@ func TestCountProcessedMessages(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, err := countProcessedMessages(now, current, rotated, filepath.Join(directory, "missing.log"))
+	got, err := collectMailStatistics(now, current, rotated, filepath.Join(directory, "missing.log"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != 2 {
-		t.Fatalf("processed messages = %d, want 2", got)
+	if got.Accepted24h != 5 || got.Delivered24h != 4 || got.Delivered1h != 2 {
+		t.Fatalf("unexpected accepted/delivered statistics: %#v", got)
+	}
+	if got.Bounced24h != 1 || got.DeferredAttempts24h != 2 || got.Rejected24h != 2 {
+		t.Fatalf("unexpected failure statistics: %#v", got)
+	}
+	if got.DeliveryDelaySamples != 5 || got.P95DeliveryDelay != 8*time.Second {
+		t.Fatalf("unexpected delivery delay statistics: %#v", got)
+	}
+	if !got.LastSuccessfulRelay.Equal(now.Add(-20 * time.Minute)) {
+		t.Fatalf("last successful relay = %s", got.LastSuccessfulRelay)
+	}
+	if got.LatestIssue.Category != "Upstream authentication failure" || !got.LatestIssue.OccurredAt.Equal(now.Add(-5*time.Minute)) {
+		t.Fatalf("latest issue = %#v", got.LatestIssue)
+	}
+}
+
+func TestMailIssueClassificationIsPrivacySafe(t *testing.T) {
+	tests := []struct {
+		name     string
+		message  string
+		fallback string
+		want     string
+	}{
+		{"authentication", "status=deferred (SASL authentication failed for private@example.com)", "deferred", "Upstream authentication failure"},
+		{"connection", "status=deferred (connect to 192.0.2.45:587: Connection timed out)", "deferred", "Upstream connection failure"},
+		{"dns", "status=deferred (Host or domain name not found for private.example)", "deferred", "DNS resolution failure"},
+		{"tls", "status=deferred (TLS handshake failed for private.example)", "deferred", "TLS negotiation failure"},
+		{"client", "Client host rejected: Access denied; from=<private@example.com>", "rejected", "Untrusted SMTP client"},
+		{"sender", "Sender address rejected: private@example.com is not allowed", "rejected", "Rejected sender"},
+		{"recipient", "status=bounced (550 5.1.1 User unknown: private@example.com)", "bounced", "Upstream recipient rejected"},
+		{"deferred fallback", "status=deferred (private detail)", "deferred", "Delivery deferred"},
+		{"bounced fallback", "status=bounced (private detail)", "bounced", "Message bounced"},
+		{"rejected fallback", "NOQUEUE: reject: private detail", "rejected", "SMTP submission rejected"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := classifyMailIssue(test.message, test.fallback)
+			if got != test.want {
+				t.Fatalf("category = %q, want %q", got, test.want)
+			}
+			if strings.Contains(got, "private") || strings.Contains(got, "192.0.2.45") || strings.Contains(got, "@") {
+				t.Fatalf("category leaked raw log content: %q", got)
+			}
+		})
+	}
+}
+
+func TestMissingMailLogsProduceEmptyStatistics(t *testing.T) {
+	now := time.Date(2026, time.July, 21, 15, 0, 0, 0, time.UTC)
+	statistics, err := collectMailStatistics(now, filepath.Join(t.TempDir(), "missing.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if statistics != (mailStatistics{}) {
+		t.Fatalf("missing logs produced statistics: %#v", statistics)
+	}
+	view := buildMailStatisticsView(now, statistics)
+	if view.P95DeliveryDelay != "No data" || view.LastSuccessfulRelay != "Never" || view.LatestIssueCategory != "No issues observed" {
+		t.Fatalf("unexpected empty statistics view: %#v", view)
+	}
+}
+
+func TestMailStatisticsReportReadFailures(t *testing.T) {
+	_, err := collectMailStatistics(time.Now(), t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "delivery statistics") {
+		t.Fatalf("read failure = %v, want a delivery statistics error", err)
+	}
+}
+
+func TestPercentile95Duration(t *testing.T) {
+	values := make([]float64, 20)
+	for index := range values {
+		values[index] = float64(index + 1)
+	}
+	if got := percentile95Duration(values); got != 19*time.Second {
+		t.Fatalf("p95 = %s, want 19s", got)
+	}
+	if got := percentile95Duration(nil); got != 0 {
+		t.Fatalf("empty p95 = %s, want zero", got)
+	}
+}
+
+func TestSummarizeQueue(t *testing.T) {
+	now := time.Date(2026, time.July, 21, 15, 0, 0, 0, time.UTC)
+	messages := []queueMessage{
+		{QueueName: "active", ArrivalTime: now.Add(-10 * time.Minute).Unix(), MessageSize: 1024},
+		{QueueName: "deferred", ArrivalTime: now.Add(-2 * time.Hour).Unix(), MessageSize: 2048},
+		{QueueName: "hold", ArrivalTime: now.Add(-time.Hour).Unix(), MessageSize: 4096},
+		{QueueName: "active", ArrivalTime: now.Add(-30 * time.Minute).Unix(), MessageSize: 512, Recipients: []queueRecipient{{DelayReason: "temporary failure"}}},
+	}
+	got := summarizeQueue(now, messages)
+	if got.Bytes != 7680 || got.Deferred != 2 || got.Held != 1 || got.OldestMessage != "2h 0m" {
+		t.Fatalf("queue summary = %#v", got)
+	}
+	if empty := summarizeQueue(now, nil); empty.OldestMessage != "None" || empty.Bytes != 0 || empty.Held != 0 {
+		t.Fatalf("empty queue summary = %#v", empty)
 	}
 }
 
 func TestTemplatesRender(t *testing.T) {
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.8.0-test" },
+		"appVersion":    func() string { return "0.9.0-test" },
 		"formatTime":    func(int64) string { return "now" },
 		"formatBytes":   formatBytes,
 		"recipientList": func([]queueRecipient) string { return "recipient@example.com" },
@@ -160,6 +278,12 @@ func TestTemplatesRender(t *testing.T) {
 		if output.Len() == 0 {
 			t.Fatalf("render %s produced no output", name)
 		}
+		if !strings.Contains(output.String(), `/static/favicon.svg`) {
+			t.Fatalf("render %s omitted the favicon", name)
+		}
+	}
+	if favicon, err := webFiles.ReadFile("web/static/favicon.svg"); err != nil || !bytes.Contains(favicon, []byte("<svg")) {
+		t.Fatalf("embedded favicon is unavailable or invalid: %v", err)
 	}
 }
 
@@ -440,7 +564,7 @@ func TestWriteUIPreview(t *testing.T) {
 		t.Skip("SMTP_ADMIN_PREVIEW_DIR is not set")
 	}
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.8.0-preview" },
+		"appVersion":    func() string { return "0.9.0-preview" },
 		"formatTime":    func(int64) string { return "2026-07-21 09:45 EDT" },
 		"formatBytes":   formatBytes,
 		"recipientList": func(recipients []queueRecipient) string { return recipients[0].Address },
@@ -473,7 +597,8 @@ func TestWriteUIPreview(t *testing.T) {
 			CertificateProgress: previewProgress,
 		}},
 		"queue.html": {name: "queue", data: pageData{
-			Title: "Mail queue", CSRF: "preview", Authenticated: true, QueueCount: 2, QueueBytes: 14336, Deferred: 1, Processed24h: 27,
+			Title: "Mail queue", CSRF: "preview", Authenticated: true, QueueCount: 2, QueueBytes: 14336, Deferred: 1, Held: 0, OldestQueued: "20m 0s",
+			MailStats:    mailStatisticsView{Accepted24h: 31, Delivered1h: 6, Delivered24h: 27, Bounced24h: 1, Rejected24h: 2, DeferredAttempts24h: 3, P95DeliveryDelay: "1.8 s", LastSuccessfulRelay: "2026-07-21 09:44:12 EDT", LatestIssueCategory: "Upstream connection failure", LatestIssueTime: "2026-07-21 08:52:03 EDT", UpdatedAt: "2026-07-21 09:45:00 EDT"},
 			SMTPHostname: "smtp.roach3s.com", SMTPAddress: "10.10.0.33", SMTPPort: 25,
 			Certificate: certificateView{State: "Ready", StateClass: "status-ready", Mode: "Managed by cert-manager", DNSNames: "smtp2.roach3s.com", Issuer: "ClusterIssuer letsencrypt-production", Expires: "Oct 18, 2026 at 10:00 AM EDT", RenewalTime: "Sep 18, 2026 at 10:00 AM EDT", Managed: true, CanRenew: true, CanRemove: true},
 			Queue: []queueMessage{
@@ -491,7 +616,7 @@ func TestWriteUIPreview(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, filename := range []string{"style.css", "app.js"} {
+	for _, filename := range []string{"style.css", "app.js", "favicon.svg"} {
 		content, err := webFiles.ReadFile("web/static/" + filename)
 		if err != nil {
 			t.Fatal(err)

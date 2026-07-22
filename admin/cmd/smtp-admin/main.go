@@ -24,6 +24,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"math"
 	"math/big"
 	"net"
 	"net/http"
@@ -52,13 +53,16 @@ const (
 var version = "dev"
 
 var (
-	domainPattern   = regexp.MustCompile(`(?i)^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$`)
-	hostnamePattern = regexp.MustCompile(`(?i)^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
-	timezonePattern = regexp.MustCompile(`^[A-Za-z0-9_+./-]{1,80}$`)
-	restrictPattern = regexp.MustCompile(`^[A-Za-z0-9_, ]{1,500}$`)
-	queueIDPattern  = regexp.MustCompile(`^[A-Za-z0-9]{5,64}$`)
-	resourcePattern = regexp.MustCompile(`^[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?$`)
-	sentLogPattern  = regexp.MustCompile(`(?i)\bpostfix/(?:smtp|lmtp)\[[0-9]+\]:\s+([a-z0-9]{5,64}):.*\bstatus=sent\b`)
+	domainPattern          = regexp.MustCompile(`(?i)^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$`)
+	hostnamePattern        = regexp.MustCompile(`(?i)^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+	timezonePattern        = regexp.MustCompile(`^[A-Za-z0-9_+./-]{1,80}$`)
+	restrictPattern        = regexp.MustCompile(`^[A-Za-z0-9_, ]{1,500}$`)
+	queueIDPattern         = regexp.MustCompile(`^[A-Za-z0-9]{5,64}$`)
+	resourcePattern        = regexp.MustCompile(`^[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?$`)
+	queueManagerLogPattern = regexp.MustCompile(`(?i)\bpostfix/qmgr\[[0-9]+\]:\s+([a-z0-9]{5,64}):.*\bfrom=<([^>]*)>`)
+	deliveryLogPattern     = regexp.MustCompile(`(?i)\bpostfix/(?:smtp|lmtp)\[[0-9]+\]:\s+([a-z0-9]{5,64}):.*\bstatus=(sent|deferred|bounced)\b`)
+	deliveryDelayPattern   = regexp.MustCompile(`(?i)\bdelay=([0-9]+(?:\.[0-9]+)?)`)
+	rejectedLogPattern     = regexp.MustCompile(`(?i)\bpostfix/(?:smtpd|postscreen)\[[0-9]+\]:.*\bNOQUEUE:\s+reject:`)
 )
 
 //go:embed web/templates/*.html web/static/*
@@ -102,7 +106,9 @@ type pageData struct {
 	QueueCount          int
 	QueueBytes          int64
 	Deferred            int
-	Processed24h        int
+	Held                int
+	OldestQueued        string
+	MailStats           mailStatisticsView
 	StatsError          string
 	SMTPHostname        string
 	SMTPAddress         string
@@ -179,6 +185,45 @@ type queueMessage struct {
 type queueRecipient struct {
 	Address     string `json:"address"`
 	DelayReason string `json:"delay_reason"`
+}
+
+type mailStatistics struct {
+	Accepted24h          int
+	Delivered1h          int
+	Delivered24h         int
+	Bounced24h           int
+	Rejected24h          int
+	DeferredAttempts24h  int
+	P95DeliveryDelay     time.Duration
+	DeliveryDelaySamples int
+	LastSuccessfulRelay  time.Time
+	LatestIssue          mailIssue
+}
+
+type mailIssue struct {
+	OccurredAt time.Time
+	Category   string
+}
+
+type mailStatisticsView struct {
+	Accepted24h         int
+	Delivered1h         int
+	Delivered24h        int
+	Bounced24h          int
+	Rejected24h         int
+	DeferredAttempts24h int
+	P95DeliveryDelay    string
+	LastSuccessfulRelay string
+	LatestIssueCategory string
+	LatestIssueTime     string
+	UpdatedAt           string
+}
+
+type queueSummary struct {
+	Bytes         int64
+	Deferred      int
+	Held          int
+	OldestMessage string
 }
 
 func main() {
@@ -581,8 +626,10 @@ func (a *app) configPost(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) queueGet(w http.ResponseWriter, r *http.Request) {
 	session, _ := a.sessions.fromRequest(r)
+	now := time.Now()
 	messages, err := loadQueue(r.Context())
-	processed, statsErr := countProcessedMessages(time.Now(), mailLogPath, mailLogPath+".1")
+	statistics, statsErr := collectMailStatistics(now, mailLogPath, mailLogPath+".1")
+	queueStats := summarizeQueue(now, messages)
 	smtpAddress, smtpPort, endpointErr := a.kube.getServiceEndpoint(r.Context(), a.smtpService)
 	configSecret, _, configErr := a.kube.getSecret(r.Context(), a.configSecret)
 	certificate, certificateErr := a.certificateStatus(r.Context())
@@ -593,7 +640,11 @@ func (a *app) queueGet(w http.ResponseWriter, r *http.Request) {
 		Notice:           r.URL.Query().Get("notice"),
 		Queue:            messages,
 		QueueCount:       len(messages),
-		Processed24h:     processed,
+		QueueBytes:       queueStats.Bytes,
+		Deferred:         queueStats.Deferred,
+		Held:             queueStats.Held,
+		OldestQueued:     queueStats.OldestMessage,
+		MailStats:        buildMailStatisticsView(now, statistics),
 		SMTPAddress:      smtpAddress,
 		SMTPPort:         smtpPort,
 		Certificate:      certificate,
@@ -615,12 +666,6 @@ func (a *app) queueGet(w http.ResponseWriter, r *http.Request) {
 		data.EndpointError += "read configured hostname: " + configErr.Error()
 	} else {
 		data.SMTPHostname = configFromSecret(configSecret).Hostname
-	}
-	for _, message := range messages {
-		data.QueueBytes += message.MessageSize
-		if strings.EqualFold(message.QueueName, "deferred") || hasDelay(message.Recipients) {
-			data.Deferred++
-		}
 	}
 	a.render(w, "queue", data, http.StatusOK)
 }
@@ -1233,20 +1278,25 @@ func loadQueue(parent context.Context) ([]queueMessage, error) {
 	return messages, nil
 }
 
-// countProcessedMessages counts unique queue IDs successfully handed off by
-// Postfix during the preceding 24 hours. A single message can produce several
-// status=sent lines when it has multiple recipients, so queue IDs are
-// de-duplicated across the current and most recently rotated log files.
-func countProcessedMessages(now time.Time, paths ...string) (int, error) {
-	cutoff := now.Add(-24 * time.Hour)
-	processed := make(map[string]struct{})
+// collectMailStatistics makes one streaming pass over the current and most
+// recently rotated Postfix logs. Message outcomes are de-duplicated by queue
+// ID, while retry and rejection records remain event counts.
+func collectMailStatistics(now time.Time, paths ...string) (mailStatistics, error) {
+	cutoff24h := now.Add(-24 * time.Hour)
+	cutoff1h := now.Add(-time.Hour)
+	accepted := make(map[string]struct{})
+	delivered24h := make(map[string]struct{})
+	delivered1h := make(map[string]struct{})
+	bounced := make(map[string]struct{})
+	deliveryDelays := make([]float64, 0)
+	statistics := mailStatistics{}
 	for _, path := range paths {
 		file, err := os.Open(path)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return 0, fmt.Errorf("read delivery statistics: %w", err)
+			return mailStatistics{}, fmt.Errorf("read delivery statistics: %w", err)
 		}
 
 		scanner := bufio.NewScanner(file)
@@ -1258,24 +1308,197 @@ func countProcessedMessages(now time.Time, paths ...string) (int, error) {
 				continue
 			}
 			timestamp, err := time.Parse(time.RFC3339Nano, line[:separator])
-			if err != nil || timestamp.Before(cutoff) || timestamp.After(now) {
+			if err != nil || timestamp.Before(cutoff24h) || timestamp.After(now) {
 				continue
 			}
-			match := sentLogPattern.FindStringSubmatch(line[separator+1:])
-			if len(match) == 2 {
-				processed[strings.ToUpper(match[1])] = struct{}{}
+			message := line[separator+1:]
+			if match := queueManagerLogPattern.FindStringSubmatch(message); len(match) == 3 && match[2] != "" {
+				accepted[strings.ToUpper(match[1])] = struct{}{}
+			}
+
+			if match := deliveryLogPattern.FindStringSubmatch(message); len(match) == 3 {
+				queueID := strings.ToUpper(match[1])
+				switch strings.ToLower(match[2]) {
+				case "sent":
+					delivered24h[queueID] = struct{}{}
+					if !timestamp.Before(cutoff1h) {
+						delivered1h[queueID] = struct{}{}
+					}
+					if statistics.LastSuccessfulRelay.IsZero() || timestamp.After(statistics.LastSuccessfulRelay) {
+						statistics.LastSuccessfulRelay = timestamp
+					}
+					if delayMatch := deliveryDelayPattern.FindStringSubmatch(message); len(delayMatch) == 2 {
+						if seconds, parseErr := strconv.ParseFloat(delayMatch[1], 64); parseErr == nil {
+							deliveryDelays = append(deliveryDelays, seconds)
+						}
+					}
+				case "deferred":
+					statistics.DeferredAttempts24h++
+					statistics.LatestIssue = newerIssue(statistics.LatestIssue, timestamp, classifyMailIssue(message, "deferred"))
+				case "bounced":
+					bounced[queueID] = struct{}{}
+					statistics.LatestIssue = newerIssue(statistics.LatestIssue, timestamp, classifyMailIssue(message, "bounced"))
+				}
+			}
+
+			if rejectedLogPattern.MatchString(message) {
+				statistics.Rejected24h++
+				statistics.LatestIssue = newerIssue(statistics.LatestIssue, timestamp, classifyMailIssue(message, "rejected"))
 			}
 		}
 		scanErr := scanner.Err()
 		closeErr := file.Close()
 		if scanErr != nil {
-			return 0, fmt.Errorf("scan delivery statistics: %w", scanErr)
+			return mailStatistics{}, fmt.Errorf("scan delivery statistics: %w", scanErr)
 		}
 		if closeErr != nil {
-			return 0, fmt.Errorf("close delivery statistics: %w", closeErr)
+			return mailStatistics{}, fmt.Errorf("close delivery statistics: %w", closeErr)
 		}
 	}
-	return len(processed), nil
+	statistics.Accepted24h = len(accepted)
+	statistics.Delivered1h = len(delivered1h)
+	statistics.Delivered24h = len(delivered24h)
+	statistics.Bounced24h = len(bounced)
+	statistics.P95DeliveryDelay = percentile95Duration(deliveryDelays)
+	statistics.DeliveryDelaySamples = len(deliveryDelays)
+	return statistics, nil
+}
+
+func newerIssue(current mailIssue, occurredAt time.Time, category string) mailIssue {
+	if category == "" || (!current.OccurredAt.IsZero() && !occurredAt.After(current.OccurredAt)) {
+		return current
+	}
+	return mailIssue{OccurredAt: occurredAt, Category: category}
+}
+
+// classifyMailIssue returns only fixed labels. Raw log content, addresses, IPs,
+// hostnames, and credentials are never copied into the dashboard view.
+func classifyMailIssue(message, fallback string) string {
+	value := strings.ToLower(message)
+	switch {
+	case strings.Contains(value, "client host rejected"),
+		strings.Contains(value, "relay access denied"),
+		strings.Contains(value, "not in mynetworks"):
+		return "Untrusted SMTP client"
+	case strings.Contains(value, "sender address rejected"),
+		strings.Contains(value, "sender domain"):
+		return "Rejected sender"
+	case strings.Contains(value, "authentication failed"),
+		strings.Contains(value, "sasl authentication"),
+		strings.Contains(value, "authentication unsuccessful"),
+		strings.Contains(value, " 535 "):
+		return "Upstream authentication failure"
+	case strings.Contains(value, "host or domain name not found"),
+		strings.Contains(value, "name service error"),
+		strings.Contains(value, "temporary lookup failure"),
+		strings.Contains(value, "dns lookup"):
+		return "DNS resolution failure"
+	case strings.Contains(value, "tls"),
+		strings.Contains(value, "starttls"),
+		strings.Contains(value, "ssl"):
+		return "TLS negotiation failure"
+	case strings.Contains(value, "timed out"),
+		strings.Contains(value, "connection refused"),
+		strings.Contains(value, "network is unreachable"),
+		strings.Contains(value, "no route to host"):
+		return "Upstream connection failure"
+	case strings.Contains(value, "recipient address rejected"),
+		strings.Contains(value, "mailbox unavailable"),
+		strings.Contains(value, "user unknown"),
+		strings.Contains(value, " 5.1.1 "):
+		return "Upstream recipient rejected"
+	}
+	switch fallback {
+	case "deferred":
+		return "Delivery deferred"
+	case "bounced":
+		return "Message bounced"
+	case "rejected":
+		return "SMTP submission rejected"
+	default:
+		return "Mail processing issue"
+	}
+}
+
+func percentile95Duration(values []float64) time.Duration {
+	if len(values) == 0 {
+		return 0
+	}
+	sort.Float64s(values)
+	rank := int(math.Ceil(0.95 * float64(len(values))))
+	return time.Duration(values[rank-1] * float64(time.Second))
+}
+
+func summarizeQueue(now time.Time, messages []queueMessage) queueSummary {
+	result := queueSummary{OldestMessage: "None"}
+	var oldest time.Time
+	for _, message := range messages {
+		result.Bytes += message.MessageSize
+		if strings.EqualFold(message.QueueName, "deferred") || hasDelay(message.Recipients) {
+			result.Deferred++
+		}
+		if strings.EqualFold(message.QueueName, "hold") || strings.EqualFold(message.QueueName, "held") {
+			result.Held++
+		}
+		if message.ArrivalTime > 0 {
+			arrival := time.Unix(message.ArrivalTime, 0)
+			if oldest.IsZero() || arrival.Before(oldest) {
+				oldest = arrival
+			}
+		}
+	}
+	if !oldest.IsZero() {
+		age := now.Sub(oldest)
+		if age < 0 {
+			age = 0
+		}
+		result.OldestMessage = formatCompactDuration(age)
+	}
+	return result
+}
+
+func buildMailStatisticsView(now time.Time, statistics mailStatistics) mailStatisticsView {
+	view := mailStatisticsView{
+		Accepted24h:         statistics.Accepted24h,
+		Delivered1h:         statistics.Delivered1h,
+		Delivered24h:        statistics.Delivered24h,
+		Bounced24h:          statistics.Bounced24h,
+		Rejected24h:         statistics.Rejected24h,
+		DeferredAttempts24h: statistics.DeferredAttempts24h,
+		P95DeliveryDelay:    "No data",
+		LastSuccessfulRelay: "Never",
+		LatestIssueCategory: "No issues observed",
+		LatestIssueTime:     "None in the last 24 hours",
+		UpdatedAt:           formatDashboardTime(now),
+	}
+	if statistics.DeliveryDelaySamples > 0 {
+		view.P95DeliveryDelay = formatCompactDuration(statistics.P95DeliveryDelay)
+	}
+	if !statistics.LastSuccessfulRelay.IsZero() {
+		view.LastSuccessfulRelay = formatDashboardTime(statistics.LastSuccessfulRelay)
+	}
+	if statistics.LatestIssue.Category != "" {
+		view.LatestIssueCategory = statistics.LatestIssue.Category
+		view.LatestIssueTime = formatDashboardTime(statistics.LatestIssue.OccurredAt)
+	}
+	return view
+}
+
+func formatDashboardTime(value time.Time) string {
+	return value.Local().Format("2006-01-02 15:04:05 MST")
+}
+
+func formatCompactDuration(value time.Duration) string {
+	if value < time.Second {
+		return fmt.Sprintf("%d ms", value.Round(time.Millisecond).Milliseconds())
+	}
+	if value < time.Minute {
+		return fmt.Sprintf("%.1f s", value.Seconds())
+	}
+	if value < time.Hour {
+		return fmt.Sprintf("%dm %ds", int(value/time.Minute), int(value%time.Minute/time.Second))
+	}
+	return fmt.Sprintf("%dh %dm", int(value/time.Hour), int(value%time.Hour/time.Minute))
 }
 
 func runPostfixCommand(parent context.Context, name string, args ...string) ([]byte, error) {
