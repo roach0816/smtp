@@ -2,7 +2,7 @@ global:
   smtpAdmin:
     image:
       repository: ghcr.io/roach0816/smtp-admin
-      tag: "0.10.0"
+      tag: "0.11.0"
       pullPolicy: IfNotPresent
     listenAddress: ":8443"
     httpListenAddress: ":8080"

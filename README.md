@@ -2,7 +2,7 @@
 
 This repository deploys a Postfix-to-Amazon-SES relay through Rancher
 Continuous Delivery (Fleet), together with a small local administration UI.
-The current application release is **0.10.0**.
+The current application release is **0.11.0**.
 The UI provides:
 
 1. A first-run configuration wizard and ongoing configuration editor.
@@ -35,7 +35,7 @@ external identity provider, analytics, or telemetry.
 - Admin Service: `LoadBalancer`, HTTP/TCP 80 redirecting to HTTPS/TCP 443
 - Queue: 1 Gi persistent volume
 - Postfix image: `boky/postfix:5.1.0`, including native ARM64 support
-- Admin image: `ghcr.io/roach0816/smtp-admin:0.10.0`
+- Admin image: `ghcr.io/roach0816/smtp-admin:0.11.0`
 
 The pinned upstream Postfix chart is vendored at
 `deploy/smtp/charts/mail-5.1.0.tgz`. Rancher Fleet requires local Helm-chart
@@ -84,7 +84,7 @@ Pushing the `admin/` directory to `main` starts
 ARM64/AMD64 image to:
 
 ```text
-ghcr.io/roach0816/smtp-admin:0.10.0
+ghcr.io/roach0816/smtp-admin:0.11.0
 ```
 
 Before deploying, confirm the workflow completed and make the GHCR package
@@ -163,7 +163,9 @@ During issuance, the Certificate page refreshes every five seconds and follows
 the CertificateRequest, ACME Order, and DNS-01 Challenge through completion.
 Provider errors and DNS propagation messages are shown inline; the initial
 `IncorrectIssuer` transition is described as replacement of the bootstrap
-self-signed certificate.
+self-signed certificate. Completed steps show their cert-manager transition
+time. Order and DNS steps use a clearly labeled **Completed by** handoff time
+when cert-manager does not expose a dedicated completion timestamp.
 
 ## 4. Add the repository to Rancher Continuous Delivery
 
@@ -280,11 +282,11 @@ the root value. Run this before committing a release:
 ```
 
 The image workflow runs the same check and refuses to publish mismatched or
-malformed versions. Release `0.10.0` is a MINOR increment from `0.9.0`. It
-introduces a card-and-chart dashboard, a cleaner configuration editor with
-additional optional Postfix controls, and collapsible certificate issuance
-details. Optional controls remain unset until explicitly configured, preserving
-the corresponding Postfix defaults.
+malformed versions. Release `0.11.0` is a MINOR increment from `0.10.0`. It
+adds completion timestamps to the cert-manager issuance timeline while keeping
+the tracker stateless. Exact Kubernetes transition times are distinguished from
+the signed-request or certificate-ready handoff times inferred for ACME Order
+and DNS validation steps.
 
 ## Operations
 

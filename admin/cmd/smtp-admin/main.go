@@ -147,10 +147,11 @@ type certificateProgressView struct {
 }
 
 type certificateProgressStep struct {
-	Name   string
-	State  string
-	Class  string
-	Detail string
+	Name       string
+	State      string
+	Class      string
+	Detail     string
+	Completion string
 }
 
 type certificateConfig struct {
@@ -2365,7 +2366,7 @@ func ownedBy(metadata resourceMetadata, kind, name string) bool {
 
 func buildCertificateProgress(certificate certificateResource, request *certificateRequestResource, order *orderResource, challenge *challengeResource) certificateProgressView {
 	steps := []certificateProgressStep{
-		{Name: "Certificate configured", State: "Complete", Class: "progress-complete", Detail: "cert-manager accepted the certificate configuration."},
+		{Name: "Certificate configured", State: "Complete", Class: "progress-complete", Detail: "cert-manager accepted the certificate configuration.", Completion: formatCertificateCompletion(certificate.Metadata.CreationTimestamp, false)},
 		{Name: "Certificate request", State: "Waiting", Class: "progress-pending", Detail: "Waiting for cert-manager to create a CertificateRequest."},
 		{Name: "ACME order", State: "Waiting", Class: "progress-pending", Detail: "Waiting for the certificate request."},
 		{Name: "DNS validation", State: "Waiting", Class: "progress-pending", Detail: "Waiting for an ACME DNS-01 challenge."},
@@ -2375,6 +2376,11 @@ func buildCertificateProgress(certificate certificateResource, request *certific
 	readyCondition := findCondition(certificate.Status.Conditions, "Ready")
 	issuingCondition := findCondition(certificate.Status.Conditions, "Issuing")
 	ready := readyCondition != nil && readyCondition.Status == "True"
+	readyCompletion := ""
+	if ready {
+		readyCompletion = formatCertificateCompletion(readyCondition.LastTransitionTime, false)
+	}
+	requestCompletionTime := ""
 
 	if request != nil {
 		steps[1] = certificateProgressStep{Name: "Certificate request", State: "In progress", Class: "progress-current", Detail: "The request is waiting for the selected issuer."}
@@ -2383,7 +2389,8 @@ func buildCertificateProgress(certificate certificateResource, request *certific
 		}
 		if condition := findCondition(request.Status.Conditions, "Ready"); condition != nil {
 			if condition.Status == "True" {
-				steps[1] = certificateProgressStep{Name: "Certificate request", State: "Complete", Class: "progress-complete", Detail: "The issuer returned a signed certificate."}
+				requestCompletionTime = condition.LastTransitionTime
+				steps[1] = certificateProgressStep{Name: "Certificate request", State: "Complete", Class: "progress-complete", Detail: "The issuer returned a signed certificate.", Completion: formatCertificateCompletion(requestCompletionTime, false)}
 			} else if condition.Reason == "Failed" {
 				steps[1] = certificateProgressStep{Name: "Certificate request", State: "Problem", Class: "progress-error", Detail: condition.Message}
 			}
@@ -2428,7 +2435,7 @@ func buildCertificateProgress(certificate certificateResource, request *certific
 				steps[index].Class = "progress-complete"
 			}
 		}
-		steps[4] = certificateProgressStep{Name: "Certificate ready", State: "Complete", Class: "progress-complete", Detail: "The issued certificate is active and will renew automatically."}
+		steps[4] = certificateProgressStep{Name: "Certificate ready", State: "Complete", Class: "progress-complete", Detail: "The issued certificate is active and will renew automatically.", Completion: readyCompletion}
 	} else {
 		detail := "cert-manager is preparing the certificate."
 		if issuingCondition != nil {
@@ -2440,7 +2447,29 @@ func buildCertificateProgress(certificate certificateResource, request *certific
 		steps[4] = certificateProgressStep{Name: "Certificate ready", State: "In progress", Class: "progress-current", Detail: detail}
 	}
 
+	handoffTime := requestCompletionTime
+	if formatCertificateCompletion(handoffTime, true) == "" && ready {
+		handoffTime = readyCondition.LastTransitionTime
+	}
+	for _, index := range []int{2, 3} {
+		if steps[index].Class == "progress-complete" {
+			steps[index].Completion = formatCertificateCompletion(handoffTime, true)
+		}
+	}
+
 	return certificateProgressView{Visible: true, InProgress: !ready, Steps: steps}
+}
+
+func formatCertificateCompletion(value string, inferred bool) string {
+	parsed, err := time.Parse(time.RFC3339Nano, value)
+	if err != nil {
+		return ""
+	}
+	prefix := "Completed"
+	if inferred {
+		prefix = "Completed by"
+	}
+	return prefix + " " + parsed.Local().Format("Jan 2, 3:04 PM MST")
 }
 
 func findCondition(conditions []certificateCondition, conditionType string) *certificateCondition {

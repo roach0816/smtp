@@ -360,7 +360,7 @@ func TestSummarizeQueue(t *testing.T) {
 
 func TestTemplatesRender(t *testing.T) {
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.10.0-test" },
+		"appVersion":    func() string { return "0.11.0-test" },
 		"formatTime":    func(int64) string { return "now" },
 		"formatBytes":   formatBytes,
 		"recipientList": func([]queueRecipient) string { return "recipient@example.com" },
@@ -389,7 +389,7 @@ func TestTemplatesRender(t *testing.T) {
 
 func TestDashboardConfigurationAndCertificatePresentation(t *testing.T) {
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.10.0-test" },
+		"appVersion":    func() string { return "0.11.0-test" },
 		"formatTime":    func(int64) string { return "now" },
 		"formatBytes":   formatBytes,
 		"recipientList": func([]queueRecipient) string { return "recipient@example.com" },
@@ -415,7 +415,7 @@ func TestDashboardConfigurationAndCertificatePresentation(t *testing.T) {
 	if strings.Contains(dashboard, "HTTPS certificate") || strings.Contains(dashboard, "Certificate status is unavailable") {
 		t.Fatal("dashboard still renders certificate status")
 	}
-	if strings.Contains(dashboard, "no telemetry or external assets") || !strings.Contains(dashboard, "SMTP Relay 0.10.0-test</footer>") {
+	if strings.Contains(dashboard, "no telemetry or external assets") || !strings.Contains(dashboard, "SMTP Relay 0.11.0-test</footer>") {
 		t.Fatal("footer was not simplified")
 	}
 
@@ -427,9 +427,12 @@ func TestDashboardConfigurationAndCertificatePresentation(t *testing.T) {
 		t.Fatal("optional Postfix values were unexpectedly pre-filled")
 	}
 
-	idle := render("certificate", pageData{Title: "Certificate", CertificateProgress: certificateProgressView{Visible: true, Steps: []certificateProgressStep{{Name: "Certificate ready"}}}})
+	idle := render("certificate", pageData{Title: "Certificate", CertificateProgress: certificateProgressView{Visible: true, Steps: []certificateProgressStep{{Name: "Certificate ready", State: "Complete", Class: "progress-complete", Completion: "Completed Jul 22, 10:42 AM EDT"}}}})
 	if !strings.Contains(idle, `class="issuance-card" >`) || strings.Contains(idle, `class="issuance-card" open`) || !strings.Contains(idle, "Show details") {
 		t.Fatal("idle certificate progress should render collapsed and expandable")
+	}
+	if !strings.Contains(idle, `<small class="progress-completion">Completed Jul 22, 10:42 AM EDT</small>`) {
+		t.Fatal("completed certificate step omitted its timestamp")
 	}
 	active := render("certificate", pageData{Title: "Certificate", CertificateProgress: certificateProgressView{Visible: true, InProgress: true, Steps: []certificateProgressStep{{Name: "Certificate ready"}}}})
 	if !strings.Contains(active, `class="issuance-card" open`) || !strings.Contains(active, "Refreshing every 5 seconds") {
@@ -684,8 +687,15 @@ func TestCertificateIssuanceProgress(t *testing.T) {
 }
 
 func TestCompletedCertificateProgressInfersCleanedChallenge(t *testing.T) {
-	certificate := certificateResource{Status: certificateStatus{Conditions: []certificateCondition{{Type: "Ready", Status: "True"}}}}
-	request := &certificateRequestResource{Status: certificateRequestStatus{Conditions: []certificateCondition{{Type: "Ready", Status: "True"}}}}
+	previousLocation := time.Local
+	time.Local = time.FixedZone("EDT", -4*60*60)
+	defer func() { time.Local = previousLocation }()
+
+	certificate := certificateResource{
+		Metadata: resourceMetadata{CreationTimestamp: "2026-07-22T13:00:00Z"},
+		Status:   certificateStatus{Conditions: []certificateCondition{{Type: "Ready", Status: "True", LastTransitionTime: "2026-07-22T13:07:00Z"}}},
+	}
+	request := &certificateRequestResource{Status: certificateRequestStatus{Conditions: []certificateCondition{{Type: "Ready", Status: "True", LastTransitionTime: "2026-07-22T13:06:00Z"}}}}
 	order := &orderResource{Status: orderStatus{State: "valid"}}
 
 	progress := buildCertificateProgress(certificate, request, order, nil)
@@ -699,6 +709,55 @@ func TestCompletedCertificateProgressInfersCleanedChallenge(t *testing.T) {
 	}
 	if !strings.Contains(progress.Steps[3].Detail, "cleaned up") {
 		t.Fatalf("cleaned Challenge was not explained: %#v", progress.Steps[3])
+	}
+	wantCompletions := []string{
+		"Completed Jul 22, 9:00 AM EDT",
+		"Completed Jul 22, 9:06 AM EDT",
+		"Completed by Jul 22, 9:06 AM EDT",
+		"Completed by Jul 22, 9:06 AM EDT",
+		"Completed Jul 22, 9:07 AM EDT",
+	}
+	for index, want := range wantCompletions {
+		if progress.Steps[index].Completion != want {
+			t.Fatalf("step %d completion = %q, want %q", index, progress.Steps[index].Completion, want)
+		}
+	}
+}
+
+func TestCompletedCertificateProgressFallsBackToReadyTransition(t *testing.T) {
+	previousLocation := time.Local
+	time.Local = time.UTC
+	defer func() { time.Local = previousLocation }()
+
+	certificate := certificateResource{
+		Metadata: resourceMetadata{CreationTimestamp: "2026-07-22T13:00:00Z"},
+		Status:   certificateStatus{Conditions: []certificateCondition{{Type: "Ready", Status: "True", LastTransitionTime: "2026-07-22T13:07:00Z"}}},
+	}
+	progress := buildCertificateProgress(certificate, nil, nil, nil)
+	if progress.Steps[1].Completion != "" {
+		t.Fatalf("missing CertificateRequest received an inferred exact timestamp: %#v", progress.Steps[1])
+	}
+	for _, index := range []int{2, 3} {
+		if progress.Steps[index].Completion != "Completed by Jul 22, 1:07 PM UTC" {
+			t.Fatalf("step %d did not fall back to Certificate readiness: %#v", index, progress.Steps[index])
+		}
+	}
+}
+
+func TestCertificateProgressOmitsMalformedAndIncompleteTimestamps(t *testing.T) {
+	certificate := certificateResource{
+		Metadata: resourceMetadata{CreationTimestamp: "not-a-time"},
+		Status: certificateStatus{Conditions: []certificateCondition{
+			{Type: "Ready", Status: "False", LastTransitionTime: "2026-07-22T13:00:00Z"},
+			{Type: "Issuing", Status: "True"},
+		}},
+	}
+	request := &certificateRequestResource{Status: certificateRequestStatus{Conditions: []certificateCondition{{Type: "Ready", Status: "True", LastTransitionTime: "malformed"}}}}
+	progress := buildCertificateProgress(certificate, request, &orderResource{Status: orderStatus{State: "pending"}}, nil)
+	for index, step := range progress.Steps {
+		if step.Completion != "" {
+			t.Fatalf("step %d rendered an invalid or incomplete timestamp: %#v", index, step)
+		}
 	}
 }
 
@@ -714,7 +773,7 @@ func TestWriteUIPreview(t *testing.T) {
 		t.Skip("SMTP_ADMIN_PREVIEW_DIR is not set")
 	}
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.10.0-preview" },
+		"appVersion":    func() string { return "0.11.0-preview" },
 		"formatTime":    func(int64) string { return "2026-07-21 09:45 EDT" },
 		"formatBytes":   formatBytes,
 		"recipientList": func(recipients []queueRecipient) string { return recipients[0].Address },
@@ -728,8 +787,8 @@ func TestWriteUIPreview(t *testing.T) {
 		t.Fatal(err)
 	}
 	previewProgress := buildCertificateProgress(
-		certificateResource{Status: certificateStatus{Conditions: []certificateCondition{{Type: "Ready", Status: "True"}}}},
-		&certificateRequestResource{Status: certificateRequestStatus{Conditions: []certificateCondition{{Type: "Ready", Status: "True"}}}},
+		certificateResource{Metadata: resourceMetadata{CreationTimestamp: "2026-07-21T13:37:00-04:00"}, Status: certificateStatus{Conditions: []certificateCondition{{Type: "Ready", Status: "True", LastTransitionTime: "2026-07-21T13:42:00-04:00"}}}},
+		&certificateRequestResource{Status: certificateRequestStatus{Conditions: []certificateCondition{{Type: "Ready", Status: "True", LastTransitionTime: "2026-07-21T13:41:00-04:00"}}}},
 		&orderResource{Status: orderStatus{State: "valid"}},
 		nil,
 	)

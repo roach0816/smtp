@@ -57,6 +57,7 @@
         <span class="progress-marker" aria-hidden="true"></span>
         <div>
           <div class="progress-title"><strong>{{.Name}}</strong><span>{{.State}}</span></div>
+          {{if .Completion}}<small class="progress-completion">{{.Completion}}</small>{{end}}
           <p>{{.Detail}}</p>
         </div>
       </li>
