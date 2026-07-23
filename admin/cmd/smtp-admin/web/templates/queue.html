@@ -21,11 +21,11 @@
   {{if .EndpointError}}<div class="alert warning" role="status">SMTP endpoint information is unavailable: {{.EndpointError}}</div>{{end}}
 
   <div class="overview-stats" aria-label="Relay overview">
-    <article class="metric-card featured"><span>Delivered (24h)</span><strong>{{.MailStats.Delivered24h}}</strong><small>Successfully handed to SES</small></article>
+    <article class="metric-card featured"><span>Delivered (24h)</span><strong>{{.MailStats.Delivered24h}}</strong><small>Successfully handed to SES</small><div class="metric-comparison {{.MailStats.DeliveredComparison.Class}}"><span class="metric-change">{{.MailStats.DeliveredComparison.Change}}</span><span>{{.MailStats.DeliveredComparison.Context}}</span></div></article>
     <article class="metric-card"><span>Queued now</span><strong>{{.QueueCount}}</strong><small>{{formatBytes .QueueBytes}} waiting</small></article>
     <article class="metric-card"><span>Deferred now</span><strong>{{.Deferred}}</strong><small>Messages awaiting another attempt</small></article>
     <article class="metric-card"><span>p95 SES handoff</span><strong>{{.MailStats.P95DeliveryDelay}}</strong><small>Successful recipient deliveries</small></article>
-    <article class="metric-card" title="Estimated from observed successful recipient handoffs at the us-east-1 list price of $0.10 per 1,000 recipients. Excludes free tier, credits, attachment data, and transfer charges."><span>Estimated SES cost · {{.MailStats.SESMonthLabel}}</span><strong>{{.MailStats.EstimatedSESCostMonth}}</strong><small>{{.MailStats.DeliveredMonth}} messages · {{.MailStats.SESRecipientsMonth}} billed recipients</small></article>
+    <article class="metric-card" title="Estimated from observed successful recipient handoffs at the us-east-1 list price of $0.10 per 1,000 recipients. Excludes free tier, credits, attachment data, and transfer charges."><span>Estimated SES cost · {{.MailStats.SESMonthLabel}}</span><strong>{{.MailStats.EstimatedSESCostMonth}}</strong><small>{{.MailStats.DeliveredMonth}} messages · {{.MailStats.SESRecipientsMonth}} billed recipients</small><div class="metric-comparison {{.MailStats.SESCostComparison.Class}}"><span class="metric-change">{{.MailStats.SESCostComparison.Change}}</span><span>{{.MailStats.SESCostComparison.Context}}</span></div></article>
   </div>
 
   <div class="dashboard-main-grid">

@@ -205,19 +205,22 @@ type queueRecipient struct {
 }
 
 type mailStatistics struct {
-	Accepted24h          int
-	Delivered1h          int
-	Delivered24h         int
-	Bounced24h           int
-	Rejected24h          int
-	DeferredAttempts24h  int
-	P95DeliveryDelay     time.Duration
-	DeliveryDelaySamples int
-	DeliveredMonth       int
-	SESRecipientsMonth   int
-	LastSuccessfulRelay  time.Time
-	LatestIssue          mailIssue
-	HourlyActivity       []mailActivityBucket
+	Accepted24h                int
+	Delivered1h                int
+	Delivered24h               int
+	DeliveredPrevious24h       int
+	Bounced24h                 int
+	Rejected24h                int
+	DeferredAttempts24h        int
+	P95DeliveryDelay           time.Duration
+	DeliveryDelaySamples       int
+	DeliveredMonth             int
+	SESRecipientsMonth         int
+	DeliveredPreviousMonth     int
+	SESRecipientsPreviousMonth int
+	LastSuccessfulRelay        time.Time
+	LatestIssue                mailIssue
+	HourlyActivity             []mailActivityBucket
 }
 
 type mailIssue struct {
@@ -229,6 +232,7 @@ type mailStatisticsView struct {
 	Accepted24h           int
 	Delivered1h           int
 	Delivered24h          int
+	DeliveredComparison   metricComparisonView
 	Bounced24h            int
 	Rejected24h           int
 	DeferredAttempts24h   int
@@ -237,10 +241,17 @@ type mailStatisticsView struct {
 	SESRecipientsMonth    int
 	SESMonthLabel         string
 	EstimatedSESCostMonth string
+	SESCostComparison     metricComparisonView
 	LastSuccessfulRelay   string
 	LatestIssueCategory   string
 	LatestIssueTime       string
 	UpdatedAt             string
+}
+
+type metricComparisonView struct {
+	Change  string
+	Context string
+	Class   string
 }
 
 type queueSummary struct {
@@ -1408,16 +1419,20 @@ func loadQueue(parent context.Context) ([]queueMessage, error) {
 // handoffs, retry attempts, and rejection records remain event counts.
 func collectMailStatistics(now time.Time, paths ...string) (mailStatistics, error) {
 	cutoff24h := now.Add(-24 * time.Hour)
+	previous24hStart := now.Add(-48 * time.Hour)
 	cutoff1h := now.Add(-time.Hour)
 	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
-	earliest := cutoff24h
-	if monthStart.Before(earliest) {
-		earliest = monthStart
+	previousMonthStart, previousMonthEnd := previousMonthToDate(now)
+	earliest := previous24hStart
+	if previousMonthStart.Before(earliest) {
+		earliest = previousMonthStart
 	}
 	accepted := make(map[string]struct{})
 	delivered24h := make(map[string]struct{})
+	deliveredPrevious24h := make(map[string]struct{})
 	delivered1h := make(map[string]struct{})
 	deliveredMonth := make(map[string]struct{})
+	deliveredPreviousMonth := make(map[string]struct{})
 	deliveredAt := make(map[string]time.Time)
 	bounced := make(map[string]struct{})
 	issueTimes := make([]time.Time, 0)
@@ -1456,7 +1471,9 @@ func collectMailStatistics(now time.Time, paths ...string) (mailStatistics, erro
 				continue
 			}
 			within24h := !timestamp.Before(cutoff24h)
+			withinPrevious24h := !timestamp.Before(previous24hStart) && timestamp.Before(cutoff24h)
 			withinMonth := !timestamp.Before(monthStart)
+			withinPreviousMonth := !timestamp.Before(previousMonthStart) && timestamp.Before(previousMonthEnd)
 			message := line[separator+1:]
 			if match := queueManagerLogPattern.FindStringSubmatch(message); within24h && len(match) == 3 && match[2] != "" {
 				accepted[strings.ToUpper(match[1])] = struct{}{}
@@ -1468,6 +1485,13 @@ func collectMailStatistics(now time.Time, paths ...string) (mailStatistics, erro
 				if status == "sent" && withinMonth {
 					deliveredMonth[queueID] = struct{}{}
 					statistics.SESRecipientsMonth++
+				}
+				if status == "sent" && withinPreviousMonth {
+					deliveredPreviousMonth[queueID] = struct{}{}
+					statistics.SESRecipientsPreviousMonth++
+				}
+				if status == "sent" && withinPrevious24h {
+					deliveredPrevious24h[queueID] = struct{}{}
 				}
 				if !within24h {
 					continue
@@ -1525,12 +1549,27 @@ func collectMailStatistics(now time.Time, paths ...string) (mailStatistics, erro
 	statistics.Accepted24h = len(accepted)
 	statistics.Delivered1h = len(delivered1h)
 	statistics.Delivered24h = len(delivered24h)
+	statistics.DeliveredPrevious24h = len(deliveredPrevious24h)
 	statistics.DeliveredMonth = len(deliveredMonth)
+	statistics.DeliveredPreviousMonth = len(deliveredPreviousMonth)
 	statistics.Bounced24h = len(bounced)
 	statistics.P95DeliveryDelay = percentile95Duration(deliveryDelays)
 	statistics.DeliveryDelaySamples = len(deliveryDelays)
 	statistics.HourlyActivity = buildHourlyActivity(now, deliveredAt, issueTimes)
 	return statistics, nil
+}
+
+func previousMonthToDate(now time.Time) (time.Time, time.Time) {
+	currentMonthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
+	previousMonthStart := currentMonthStart.AddDate(0, -1, 0)
+	lastPreviousMonthDay := currentMonthStart.Add(-time.Nanosecond).Day()
+	if now.Day() > lastPreviousMonthDay {
+		return previousMonthStart, currentMonthStart
+	}
+	return previousMonthStart, time.Date(
+		previousMonthStart.Year(), previousMonthStart.Month(), now.Day(),
+		now.Hour(), now.Minute(), now.Second(), now.Nanosecond(), now.Location(),
+	)
 }
 
 func discoverMailLogs(base string) []string {
@@ -1672,10 +1711,13 @@ func summarizeQueue(now time.Time, messages []queueMessage) queueSummary {
 }
 
 func buildMailStatisticsView(now time.Time, statistics mailStatistics) mailStatisticsView {
+	previousMonthStart, _ := previousMonthToDate(now)
+	previousMonthCost := formatEstimatedSESCost(statistics.SESRecipientsPreviousMonth)
 	view := mailStatisticsView{
 		Accepted24h:           statistics.Accepted24h,
 		Delivered1h:           statistics.Delivered1h,
 		Delivered24h:          statistics.Delivered24h,
+		DeliveredComparison:   buildMetricComparison(statistics.Delivered24h, statistics.DeliveredPrevious24h, fmt.Sprintf("Previous 24h: %d", statistics.DeliveredPrevious24h)),
 		Bounced24h:            statistics.Bounced24h,
 		Rejected24h:           statistics.Rejected24h,
 		DeferredAttempts24h:   statistics.DeferredAttempts24h,
@@ -1684,6 +1726,7 @@ func buildMailStatisticsView(now time.Time, statistics mailStatistics) mailStati
 		SESRecipientsMonth:    statistics.SESRecipientsMonth,
 		SESMonthLabel:         now.Format("January"),
 		EstimatedSESCostMonth: formatEstimatedSESCost(statistics.SESRecipientsMonth),
+		SESCostComparison:     buildMetricComparison(statistics.SESRecipientsMonth, statistics.SESRecipientsPreviousMonth, fmt.Sprintf("Same point in %s: %s", previousMonthStart.Format("January"), previousMonthCost)),
 		LastSuccessfulRelay:   "Never",
 		LatestIssueCategory:   "No issues observed",
 		LatestIssueTime:       "None in the last 24 hours",
@@ -1698,6 +1741,27 @@ func buildMailStatisticsView(now time.Time, statistics mailStatistics) mailStati
 	if statistics.LatestIssue.Category != "" {
 		view.LatestIssueCategory = statistics.LatestIssue.Category
 		view.LatestIssueTime = formatDashboardTime(statistics.LatestIssue.OccurredAt)
+	}
+	return view
+}
+
+func buildMetricComparison(current, previous int, context string) metricComparisonView {
+	view := metricComparisonView{Context: context, Class: "trend-neutral", Change: "No change"}
+	if current == previous {
+		return view
+	}
+	if previous == 0 {
+		view.Change = "New activity"
+		view.Class = "trend-up"
+		return view
+	}
+	change := (float64(current-previous) / float64(previous)) * 100
+	if change > 0 {
+		view.Change = fmt.Sprintf("↑ %.1f%%", change)
+		view.Class = "trend-up"
+	} else {
+		view.Change = fmt.Sprintf("↓ %.1f%%", math.Abs(change))
+		view.Class = "trend-down"
 	}
 	return view
 }

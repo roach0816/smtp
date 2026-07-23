@@ -16,14 +16,14 @@
       <fieldset class="config-card">
         <legend>Server identity</legend>
         <p class="config-description">How this relay identifies itself and formats its local logs.</p>
-        <label>Postfix hostname
+        <label><span class="field-label">Postfix hostname</span>
           <input name="hostname" value="{{.Config.Hostname}}" required autocomplete="off" placeholder="smtp.example.com">
         </label>
         <div class="grid two">
-          <label>Time zone
+          <label><span class="field-label">Time zone</span>
             <input name="timezone" value="{{.Config.Timezone}}" required autocomplete="off" placeholder="America/New_York">
           </label>
-          <label>Container log format
+          <label><span class="field-label">Container log format</span>
             <select name="log_format">
               <option value="json" {{if eq .Config.LogFormat "json"}}selected{{end}}>JSON</option>
               <option value="plain" {{if eq .Config.LogFormat "plain"}}selected{{end}}>Plain text</option>
@@ -35,19 +35,19 @@
       <fieldset class="config-card">
         <legend>Amazon SES relay</legend>
         <p class="config-description">Credentials and transport security for the upstream SMTP handoff.</p>
-        <label>Relay host
+        <label><span class="field-label">Relay host</span>
           <input name="relay_host" value="{{.Config.RelayHost}}" required autocomplete="off" placeholder="[email-smtp.us-east-1.amazonaws.com]:587">
         </label>
         <div class="grid two">
-          <label>SES SMTP username
+          <label><span class="field-label">SES SMTP username</span>
             <input name="relay_username" value="{{.Config.RelayUsername}}" required autocomplete="off" spellcheck="false">
           </label>
-          <label>SES SMTP password
+          <label><span class="field-label">SES SMTP password</span>
             <input type="password" name="relay_password" autocomplete="new-password">
             <small>Leave blank to keep the current password.</small>
           </label>
         </div>
-        <label>TLS security level
+        <label><span class="field-label">TLS security level</span>
           <select name="tls_security_level">
             <option value="encrypt" {{if eq .Config.TLSSecurityLevel "encrypt"}}selected{{end}}>Require encryption</option>
             <option value="may" {{if eq .Config.TLSSecurityLevel "may"}}selected{{end}}>Use TLS when available</option>
@@ -59,11 +59,11 @@
         <legend>Relay authorization</legend>
         <p class="config-description">Define which local clients and sender domains are allowed to use this relay.</p>
         <div class="grid two">
-          <label>Allowed sender domains
+          <label><span class="field-label">Allowed sender domains</span>
             <textarea name="allowed_sender_domains" rows="3" required spellcheck="false">{{.Config.AllowedSenderDomains}}</textarea>
             <small>Space-separated domains. Only these From domains may relay.</small>
           </label>
-          <label>Trusted client networks
+          <label><span class="field-label">Trusted client networks</span>
             <textarea name="my_networks" rows="3" required spellcheck="false">{{.Config.MyNetworks}}</textarea>
             <small>Private or loopback CIDRs only, separated by spaces.</small>
           </label>
@@ -74,11 +74,11 @@
         <legend>Delivery limits</legend>
         <p class="config-description">Optional caps for message and recipient size. Blank values use Postfix defaults.</p>
         <div class="grid two">
-          <label><span>Message size limit <span class="optional-label">Optional</span></span>
+          <label><span class="field-label">Message size limit <span class="optional-label">Optional</span></span>
             <input type="number" min="0" name="message_size_limit" value="{{.Config.MessageSizeLimit}}" inputmode="numeric" placeholder="Bytes">
             <small>Maximum accepted message size in bytes.</small>
           </label>
-          <label><span>Recipients per message <span class="optional-label">Optional</span></span>
+          <label><span class="field-label">Recipients per message <span class="optional-label">Optional</span></span>
             <input type="number" min="1" name="recipient_limit" value="{{.Config.RecipientLimit}}" inputmode="numeric">
             <small>Maximum RCPT TO commands per message.</small>
           </label>
@@ -89,13 +89,13 @@
         <legend>Client controls</legend>
         <p class="config-description">Optional safeguards for SMTP clients. Blank values retain Postfix defaults.</p>
         <div class="grid three">
-          <label><span>Concurrent connections <span class="optional-label">Optional</span></span>
+          <label><span class="field-label">Concurrent connections <span class="optional-label">Optional</span></span>
             <input type="number" min="0" name="client_connection_limit" value="{{.Config.ClientConnectionLimit}}" inputmode="numeric">
           </label>
-          <label><span>Connection rate <span class="optional-label">Optional</span></span>
+          <label><span class="field-label">Connection rate <span class="optional-label">Optional</span></span>
             <input type="number" min="0" name="client_connection_rate" value="{{.Config.ClientConnectionRate}}" inputmode="numeric">
           </label>
-          <label><span>Message rate <span class="optional-label">Optional</span></span>
+          <label><span class="field-label">Message rate <span class="optional-label">Optional</span></span>
             <input type="number" min="0" name="client_message_rate" value="{{.Config.ClientMessageRate}}" inputmode="numeric">
           </label>
         </div>
@@ -105,13 +105,13 @@
         <legend>Queue and retry behavior</legend>
         <p class="config-description">Optional Postfix durations such as <code>30m</code>, <code>5d</code>, or <code>1w</code>.</p>
         <div class="grid three">
-          <label><span>Maximum queue lifetime <span class="optional-label">Optional</span></span>
+          <label><span class="field-label">Maximum queue lifetime <span class="optional-label">Optional</span></span>
             <input name="maximal_queue_lifetime" value="{{.Config.MaximalQueueLifetime}}" autocomplete="off" placeholder="5d">
           </label>
-          <label><span>Bounce queue lifetime <span class="optional-label">Optional</span></span>
+          <label><span class="field-label">Bounce queue lifetime <span class="optional-label">Optional</span></span>
             <input name="bounce_queue_lifetime" value="{{.Config.BounceQueueLifetime}}" autocomplete="off" placeholder="5d">
           </label>
-          <label><span>Delay warning time <span class="optional-label">Optional</span></span>
+          <label><span class="field-label">Delay warning time <span class="optional-label">Optional</span></span>
             <input name="delay_warning_time" value="{{.Config.DelayWarningTime}}" autocomplete="off" placeholder="0h">
           </label>
         </div>
@@ -121,14 +121,14 @@
         <legend>SMTP protocol and diagnostics</legend>
         <p class="config-description">Compatibility and troubleshooting controls. Blank values use Postfix defaults.</p>
         <div class="grid two">
-          <label><span>Require HELO/EHLO <span class="optional-label">Optional</span></span>
+          <label><span class="field-label">Require HELO/EHLO <span class="optional-label">Optional</span></span>
             <select name="helo_required">
               <option value="" {{if eq .Config.HELORequired ""}}selected{{end}}>Use Postfix default</option>
               <option value="yes" {{if eq .Config.HELORequired "yes"}}selected{{end}}>Yes</option>
               <option value="no" {{if eq .Config.HELORequired "no"}}selected{{end}}>No</option>
             </select>
           </label>
-          <label><span>Outbound TLS log level <span class="optional-label">Optional</span></span>
+          <label><span class="field-label">Outbound TLS log level <span class="optional-label">Optional</span></span>
             <select name="tls_log_level">
               <option value="" {{if eq .Config.TLSLogLevel ""}}selected{{end}}>Use Postfix default</option>
               <option value="0" {{if eq .Config.TLSLogLevel "0"}}selected{{end}}>0 — Disabled</option>
@@ -145,7 +145,7 @@
         <summary>Advanced relay policy</summary>
         <div class="details-body">
           <p class="config-description">Edit the raw Postfix recipient restriction chain. Incorrect values can prevent relaying.</p>
-          <label>Recipient restrictions
+          <label><span class="field-label">Recipient restrictions</span>
             <input name="recipient_restrictions" value="{{.Config.RecipientRestrictions}}" required spellcheck="false">
           </label>
         </div>
@@ -155,10 +155,10 @@
         <legend>Administrator password</legend>
         <p class="config-description">Leave both fields blank to keep the current password.</p>
         <div class="grid two">
-          <label>New password
+          <label><span class="field-label">New password</span>
             <input type="password" name="new_admin_password" minlength="12" maxlength="256" autocomplete="new-password">
           </label>
-          <label>Confirm new password
+          <label><span class="field-label">Confirm new password</span>
             <input type="password" name="new_admin_password_confirm" minlength="12" maxlength="256" autocomplete="new-password">
           </label>
         </div>

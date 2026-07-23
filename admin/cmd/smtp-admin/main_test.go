@@ -230,7 +230,7 @@ func TestCollectMailStatistics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Accepted24h != 5 || got.Delivered24h != 4 || got.Delivered1h != 2 {
+	if got.Accepted24h != 5 || got.Delivered24h != 4 || got.Delivered1h != 2 || got.DeliveredPrevious24h != 1 {
 		t.Fatalf("unexpected accepted/delivered statistics: %#v", got)
 	}
 	if got.DeliveredMonth != 5 || got.SESRecipientsMonth != 6 {
@@ -269,6 +269,7 @@ func TestMonthlySESStatisticsUseCurrentLocalMonth(t *testing.T) {
 	}
 	path := filepath.Join(t.TempDir(), "mail.log")
 	contents := line(time.Date(2026, time.July, 31, 23, 59, 0, 0, location), "JULY00001") +
+		line(time.Date(2026, time.July, 1, 0, 30, 0, 0, location), "JULYMTD01") +
 		line(time.Date(2026, time.August, 1, 0, 1, 0, 0, location), "AUGUST001") +
 		line(time.Date(2026, time.August, 1, 0, 2, 0, 0, location), "AUGUST001") +
 		line(time.Date(2026, time.August, 1, 0, 3, 0, 0, location), "AUGUST002")
@@ -283,9 +284,27 @@ func TestMonthlySESStatisticsUseCurrentLocalMonth(t *testing.T) {
 	if statistics.Delivered24h != 3 || statistics.DeliveredMonth != 2 || statistics.SESRecipientsMonth != 3 {
 		t.Fatalf("month boundary statistics = %#v", statistics)
 	}
+	if statistics.DeliveredPreviousMonth != 1 || statistics.SESRecipientsPreviousMonth != 1 {
+		t.Fatalf("previous month-to-date statistics = %#v", statistics)
+	}
 	view := buildMailStatisticsView(now, statistics)
 	if view.SESMonthLabel != "August" || view.EstimatedSESCostMonth != "$0.0003" {
 		t.Fatalf("monthly SES view = %#v", view)
+	}
+	if view.SESCostComparison.Change != "↑ 200.0%" || view.SESCostComparison.Context != "Same point in July: $0.0001" {
+		t.Fatalf("monthly SES comparison = %#v", view.SESCostComparison)
+	}
+}
+
+func TestPreviousMonthToDateClampsShorterMonth(t *testing.T) {
+	location := time.FixedZone("EST", -5*60*60)
+	start, end := previousMonthToDate(time.Date(2027, time.March, 31, 14, 30, 0, 0, location))
+	if !start.Equal(time.Date(2027, time.February, 1, 0, 0, 0, 0, location)) || !end.Equal(time.Date(2027, time.March, 1, 0, 0, 0, 0, location)) {
+		t.Fatalf("clamped previous month period = %s through %s", start, end)
+	}
+	start, end = previousMonthToDate(time.Date(2026, time.July, 23, 9, 15, 0, 0, location))
+	if !start.Equal(time.Date(2026, time.June, 1, 0, 0, 0, 0, location)) || !end.Equal(time.Date(2026, time.June, 23, 9, 15, 0, 0, location)) {
+		t.Fatalf("matched previous month period = %s through %s", start, end)
 	}
 }
 
@@ -347,6 +366,24 @@ func TestEstimatedSESCostFormatting(t *testing.T) {
 	for _, test := range tests {
 		if got := formatEstimatedSESCost(test.recipients); got != test.want {
 			t.Errorf("formatEstimatedSESCost(%d) = %q, want %q", test.recipients, got, test.want)
+		}
+	}
+}
+
+func TestMetricComparisonFormatting(t *testing.T) {
+	tests := []struct {
+		current, previous int
+		change, class     string
+	}{
+		{0, 0, "No change", "trend-neutral"},
+		{4, 0, "New activity", "trend-up"},
+		{125, 100, "↑ 25.0%", "trend-up"},
+		{75, 100, "↓ 25.0%", "trend-down"},
+	}
+	for _, test := range tests {
+		got := buildMetricComparison(test.current, test.previous, "comparison period")
+		if got.Change != test.change || got.Class != test.class || got.Context != "comparison period" {
+			t.Errorf("comparison %d/%d = %#v", test.current, test.previous, got)
 		}
 	}
 }
@@ -465,7 +502,7 @@ func TestSummarizeQueue(t *testing.T) {
 
 func TestTemplatesRender(t *testing.T) {
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.12.0-test" },
+		"appVersion":    func() string { return "0.13.0-test" },
 		"formatTime":    func(int64) string { return "now" },
 		"formatBytes":   formatBytes,
 		"recipientList": func([]queueRecipient) string { return "recipient@example.com" },
@@ -494,7 +531,7 @@ func TestTemplatesRender(t *testing.T) {
 
 func TestDashboardConfigurationAndCertificatePresentation(t *testing.T) {
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.12.0-test" },
+		"appVersion":    func() string { return "0.13.0-test" },
 		"formatTime":    func(int64) string { return "now" },
 		"formatBytes":   formatBytes,
 		"recipientList": func([]queueRecipient) string { return "recipient@example.com" },
@@ -513,7 +550,7 @@ func TestDashboardConfigurationAndCertificatePresentation(t *testing.T) {
 		return output.String()
 	}
 
-	dashboard := render("queue", pageData{Title: "Dashboard", ActivityChart: buildActivityChartView(make([]mailActivityBucket, 24)), MailStats: mailStatisticsView{SESMonthLabel: "July", DeliveredMonth: 42, SESRecipientsMonth: 47, EstimatedSESCostMonth: "$0.0047"}})
+	dashboard := render("queue", pageData{Title: "Dashboard", ActivityChart: buildActivityChartView(make([]mailActivityBucket, 24)), MailStats: mailStatisticsView{Delivered24h: 12, DeliveredComparison: metricComparisonView{Change: "↑ 20.0%", Context: "Previous 24h: 10", Class: "trend-up"}, SESMonthLabel: "July", DeliveredMonth: 42, SESRecipientsMonth: 47, EstimatedSESCostMonth: "$0.0047", SESCostComparison: metricComparisonView{Change: "↓ 10.0%", Context: "Same point in June: $0.0052", Class: "trend-down"}}})
 	if !strings.Contains(dashboard, "Last 24 hours") || !strings.Contains(dashboard, `class="activity-chart"`) || !strings.Contains(dashboard, "Queue information") {
 		t.Fatal("dashboard omitted the chart or queue information layout")
 	}
@@ -523,7 +560,10 @@ func TestDashboardConfigurationAndCertificatePresentation(t *testing.T) {
 	if !strings.Contains(dashboard, "Estimated SES cost · July") || !strings.Contains(dashboard, "$0.0047") || !strings.Contains(dashboard, "42 messages · 47 billed recipients") {
 		t.Fatal("dashboard omitted the current-month SES cost estimate")
 	}
-	if strings.Contains(dashboard, "no telemetry or external assets") || !strings.Contains(dashboard, "SMTP Relay 0.12.0-test</footer>") {
+	if !strings.Contains(dashboard, "Previous 24h: 10") || !strings.Contains(dashboard, "Same point in June: $0.0052") || !strings.Contains(dashboard, "trend-down") {
+		t.Fatal("dashboard omitted period comparisons")
+	}
+	if strings.Contains(dashboard, "no telemetry or external assets") || !strings.Contains(dashboard, "SMTP Relay 0.13.0-test</footer>") {
 		t.Fatal("footer was not simplified")
 	}
 
@@ -533,6 +573,16 @@ func TestDashboardConfigurationAndCertificatePresentation(t *testing.T) {
 	}
 	if !strings.Contains(configuration, `name="message_size_limit" value=""`) || !strings.Contains(configuration, `<option value="" selected>Use Postfix default</option>`) {
 		t.Fatal("optional Postfix values were unexpectedly pre-filled")
+	}
+	if strings.Count(configuration, `class="field-label"`) < 20 {
+		t.Fatal("configuration controls do not consistently use aligned field labels")
+	}
+	style, err := webFiles.ReadFile("web/static/style.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(style, []byte("align-items: stretch")) || !bytes.Contains(style, []byte("min-height: 2.5em")) {
+		t.Fatal("configuration card or field alignment rules are missing")
 	}
 
 	idle := render("certificate", pageData{Title: "Certificate", CertificateProgress: certificateProgressView{Visible: true, Steps: []certificateProgressStep{{Name: "Certificate ready", State: "Complete", Class: "progress-complete", Completion: "Completed Jul 22, 10:42 AM EDT"}}}})
@@ -881,7 +931,7 @@ func TestWriteUIPreview(t *testing.T) {
 		t.Skip("SMTP_ADMIN_PREVIEW_DIR is not set")
 	}
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.12.0-preview" },
+		"appVersion":    func() string { return "0.13.0-preview" },
 		"formatTime":    func(int64) string { return "2026-07-21 09:45 EDT" },
 		"formatBytes":   formatBytes,
 		"recipientList": func(recipients []queueRecipient) string { return recipients[0].Address },
@@ -922,7 +972,7 @@ func TestWriteUIPreview(t *testing.T) {
 		}},
 		"queue.html": {name: "queue", data: pageData{
 			Title: "Dashboard", CSRF: "preview", Authenticated: true, QueueCount: 2, QueueBytes: 14336, Deferred: 1, Held: 0, OldestQueued: "20m 0s",
-			MailStats: mailStatisticsView{Accepted24h: 31, Delivered1h: 6, Delivered24h: 27, Bounced24h: 1, Rejected24h: 2, DeferredAttempts24h: 3, P95DeliveryDelay: "1.8 s", DeliveredMonth: 743, SESRecipientsMonth: 816, SESMonthLabel: "July", EstimatedSESCostMonth: "$0.0816", LastSuccessfulRelay: "2026-07-21 09:44:12 EDT", LatestIssueCategory: "Upstream connection failure", LatestIssueTime: "2026-07-21 08:52:03 EDT", UpdatedAt: "2026-07-21 09:45:00 EDT"},
+			MailStats: mailStatisticsView{Accepted24h: 31, Delivered1h: 6, Delivered24h: 27, DeliveredComparison: metricComparisonView{Change: "↑ 17.4%", Context: "Previous 24h: 23", Class: "trend-up"}, Bounced24h: 1, Rejected24h: 2, DeferredAttempts24h: 3, P95DeliveryDelay: "1.8 s", DeliveredMonth: 743, SESRecipientsMonth: 816, SESMonthLabel: "July", EstimatedSESCostMonth: "$0.0816", SESCostComparison: metricComparisonView{Change: "↓ 8.1%", Context: "Same point in June: $0.0888", Class: "trend-down"}, LastSuccessfulRelay: "2026-07-21 09:44:12 EDT", LatestIssueCategory: "Upstream connection failure", LatestIssueTime: "2026-07-21 08:52:03 EDT", UpdatedAt: "2026-07-21 09:45:00 EDT"},
 			ActivityChart: buildActivityChartView([]mailActivityBucket{
 				{Start: time.Date(2026, 7, 20, 10, 0, 0, 0, time.Local), Delivered: 1}, {Start: time.Date(2026, 7, 20, 11, 0, 0, 0, time.Local), Delivered: 3},
 				{Start: time.Date(2026, 7, 20, 12, 0, 0, 0, time.Local), Delivered: 7, Issues: 1}, {Start: time.Date(2026, 7, 20, 13, 0, 0, 0, time.Local), Delivered: 2},
