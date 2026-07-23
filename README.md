@@ -2,7 +2,7 @@
 
 This repository deploys a Postfix-to-Amazon-SES relay through Rancher
 Continuous Delivery (Fleet), together with a small local administration UI.
-The current application release is **0.11.0**.
+The current application release is **0.12.0**.
 The UI provides:
 
 1. A first-run configuration wizard and ongoing configuration editor.
@@ -35,7 +35,7 @@ external identity provider, analytics, or telemetry.
 - Admin Service: `LoadBalancer`, HTTP/TCP 80 redirecting to HTTPS/TCP 443
 - Queue: 1 Gi persistent volume
 - Postfix image: `boky/postfix:5.1.0`, including native ARM64 support
-- Admin image: `ghcr.io/roach0816/smtp-admin:0.11.0`
+- Admin image: `ghcr.io/roach0816/smtp-admin:0.12.0`
 
 The pinned upstream Postfix chart is vendored at
 `deploy/smtp/charts/mail-5.1.0.tgz`. Rancher Fleet requires local Helm-chart
@@ -84,7 +84,7 @@ Pushing the `admin/` directory to `main` starts
 ARM64/AMD64 image to:
 
 ```text
-ghcr.io/roach0816/smtp-admin:0.11.0
+ghcr.io/roach0816/smtp-admin:0.12.0
 ```
 
 Before deploying, confirm the workflow completed and make the GHCR package
@@ -282,11 +282,10 @@ the root value. Run this before committing a release:
 ```
 
 The image workflow runs the same check and refuses to publish mismatched or
-malformed versions. Release `0.11.0` is a MINOR increment from `0.10.0`. It
-adds completion timestamps to the cert-manager issuance timeline while keeping
-the tracker stateless. Exact Kubernetes transition times are distinguished from
-the signed-request or certificate-ready handoff times inferred for ACME Order
-and DNS validation steps.
+malformed versions. Release `0.12.0` is a MINOR increment from `0.11.0`. It
+adds a current-month Amazon SES sending-cost estimate based on successful
+recipient handoffs observed in the retained Postfix logs. The estimate uses the
+us-east-1 list price and does not require AWS credentials or billing API access.
 
 ## Operations
 
@@ -295,15 +294,22 @@ It charts delivered messages and issue events across the rolling 24-hour window,
 shows current queue pressure, accepted/delivered/bounced/rejected activity,
 deferred attempts, p95 SES handoff delay, the last successful SES handoff, and a
 privacy-safe latest issue category. It also displays the live SMTP LoadBalancer
-address alongside the configured DNS hostname. Certificate lifecycle details
-and controls live on the dedicated Certificate page.
+address alongside the configured DNS hostname. A monthly card estimates the
+us-east-1 SES outbound sending charge at $0.10 per 1,000 successful recipient
+handoffs, based on [Amazon SES pricing](https://aws.amazon.com/ses/pricing/).
+It excludes free-tier allowances, credits, attachment-data charges, and data
+transfer, so it is not a replacement for the AWS bill. Certificate lifecycle
+details and controls live on the dedicated Certificate page.
 
 SMTP and certificate application settings are managed in the web interface;
 only deployment plumbing such as images, ports, storage, and the MetalLB VIP
-remains in Git. A small rotating Postfix delivery log is kept on the existing
-queue volume, so these statistics need no database or additional metrics
-container. “Delivered” means Postfix successfully handed a message to SES; it
-does not confirm final placement in the recipient's inbox.
+remains in Git. Thirty-five compressed daily Postfix logs are retained on the
+existing queue volume, so the current calendar month can be calculated without
+a database or additional metrics container. Immediately after upgrading from an
+older release, the first monthly total only includes the logs that were already
+retained; following months have complete coverage. “Delivered” means Postfix
+successfully handed a message to SES; it does not confirm final placement in the
+recipient's inbox.
 Equivalent CLI operations remain available:
 
 ```sh

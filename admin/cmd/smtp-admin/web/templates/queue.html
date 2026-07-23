@@ -25,6 +25,7 @@
     <article class="metric-card"><span>Queued now</span><strong>{{.QueueCount}}</strong><small>{{formatBytes .QueueBytes}} waiting</small></article>
     <article class="metric-card"><span>Deferred now</span><strong>{{.Deferred}}</strong><small>Messages awaiting another attempt</small></article>
     <article class="metric-card"><span>p95 SES handoff</span><strong>{{.MailStats.P95DeliveryDelay}}</strong><small>Successful recipient deliveries</small></article>
+    <article class="metric-card" title="Estimated from observed successful recipient handoffs at the us-east-1 list price of $0.10 per 1,000 recipients. Excludes free tier, credits, attachment data, and transfer charges."><span>Estimated SES cost · {{.MailStats.SESMonthLabel}}</span><strong>{{.MailStats.EstimatedSESCostMonth}}</strong><small>{{.MailStats.DeliveredMonth}} messages · {{.MailStats.SESRecipientsMonth}} billed recipients</small></article>
   </div>
 
   <div class="dashboard-main-grid">

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"html/template"
@@ -232,6 +233,9 @@ func TestCollectMailStatistics(t *testing.T) {
 	if got.Accepted24h != 5 || got.Delivered24h != 4 || got.Delivered1h != 2 {
 		t.Fatalf("unexpected accepted/delivered statistics: %#v", got)
 	}
+	if got.DeliveredMonth != 5 || got.SESRecipientsMonth != 6 {
+		t.Fatalf("unexpected monthly SES statistics: %#v", got)
+	}
 	if got.Bounced24h != 1 || got.DeferredAttempts24h != 2 || got.Rejected24h != 2 {
 		t.Fatalf("unexpected failure statistics: %#v", got)
 	}
@@ -254,6 +258,96 @@ func TestCollectMailStatistics(t *testing.T) {
 	}
 	if delivered != 4 || issues != 6 {
 		t.Fatalf("hourly activity totals = %d delivered, %d issues", delivered, issues)
+	}
+}
+
+func TestMonthlySESStatisticsUseCurrentLocalMonth(t *testing.T) {
+	location := time.FixedZone("EDT", -4*60*60)
+	now := time.Date(2026, time.August, 1, 1, 0, 0, 0, location)
+	line := func(timestamp time.Time, queueID string) string {
+		return timestamp.Format(time.RFC3339Nano) + " smtp postfix/smtp[42]: " + queueID + ": to=<private@example.com>, relay=email-smtp.example:587, delay=0.2, status=sent (250 Ok)\n"
+	}
+	path := filepath.Join(t.TempDir(), "mail.log")
+	contents := line(time.Date(2026, time.July, 31, 23, 59, 0, 0, location), "JULY00001") +
+		line(time.Date(2026, time.August, 1, 0, 1, 0, 0, location), "AUGUST001") +
+		line(time.Date(2026, time.August, 1, 0, 2, 0, 0, location), "AUGUST001") +
+		line(time.Date(2026, time.August, 1, 0, 3, 0, 0, location), "AUGUST002")
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	statistics, err := collectMailStatistics(now, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if statistics.Delivered24h != 3 || statistics.DeliveredMonth != 2 || statistics.SESRecipientsMonth != 3 {
+		t.Fatalf("month boundary statistics = %#v", statistics)
+	}
+	view := buildMailStatisticsView(now, statistics)
+	if view.SESMonthLabel != "August" || view.EstimatedSESCostMonth != "$0.0003" {
+		t.Fatalf("monthly SES view = %#v", view)
+	}
+}
+
+func TestDiscoverAndReadCompressedMonthlyMailLogs(t *testing.T) {
+	now := time.Date(2026, time.July, 22, 15, 0, 0, 0, time.UTC)
+	base := filepath.Join(t.TempDir(), "mail.log")
+	line := func(timestamp time.Time, queueID string) string {
+		return timestamp.Format(time.RFC3339Nano) + " smtp postfix/smtp[42]: " + queueID + ": to=<private@example.com>, relay=email-smtp.example:587, delay=0.2, status=sent (250 Ok)\n"
+	}
+	if err := os.WriteFile(base, []byte(line(now.Add(-time.Hour), "CURRENT01")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(base+".1", []byte(line(now.Add(-25*time.Hour), "ROTATED01")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	compressedFile, err := os.Create(base + ".2.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	compressed := gzip.NewWriter(compressedFile)
+	if _, err := compressed.Write([]byte(line(now.Add(-48*time.Hour), "COMPRESS1"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := compressed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := compressedFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(base+".ignored", []byte("not a rotated log"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	paths := discoverMailLogs(base)
+	if len(paths) != 3 {
+		t.Fatalf("discovered logs = %#v, want current and two rotations", paths)
+	}
+	statistics, err := collectMailStatistics(now, paths...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if statistics.DeliveredMonth != 3 || statistics.SESRecipientsMonth != 3 || statistics.Delivered24h != 1 {
+		t.Fatalf("compressed monthly statistics = %#v", statistics)
+	}
+}
+
+func TestEstimatedSESCostFormatting(t *testing.T) {
+	tests := []struct {
+		recipients int
+		want       string
+	}{
+		{0, "$0.00"},
+		{1, "$0.0001"},
+		{99, "$0.0099"},
+		{100, "$0.01"},
+		{1000, "$0.10"},
+		{1_000_000, "$100.00"},
+	}
+	for _, test := range tests {
+		if got := formatEstimatedSESCost(test.recipients); got != test.want {
+			t.Errorf("formatEstimatedSESCost(%d) = %q, want %q", test.recipients, got, test.want)
+		}
 	}
 }
 
@@ -328,6 +422,17 @@ func TestMailStatisticsReportReadFailures(t *testing.T) {
 	}
 }
 
+func TestMailStatisticsReportCorruptCompressedLogs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mail.log.2.gz")
+	if err := os.WriteFile(path, []byte("not gzip data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := collectMailStatistics(time.Now(), path)
+	if err == nil || !strings.Contains(err.Error(), "compressed delivery statistics") {
+		t.Fatalf("compressed read failure = %v", err)
+	}
+}
+
 func TestPercentile95Duration(t *testing.T) {
 	values := make([]float64, 20)
 	for index := range values {
@@ -360,7 +465,7 @@ func TestSummarizeQueue(t *testing.T) {
 
 func TestTemplatesRender(t *testing.T) {
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.11.0-test" },
+		"appVersion":    func() string { return "0.12.0-test" },
 		"formatTime":    func(int64) string { return "now" },
 		"formatBytes":   formatBytes,
 		"recipientList": func([]queueRecipient) string { return "recipient@example.com" },
@@ -389,7 +494,7 @@ func TestTemplatesRender(t *testing.T) {
 
 func TestDashboardConfigurationAndCertificatePresentation(t *testing.T) {
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.11.0-test" },
+		"appVersion":    func() string { return "0.12.0-test" },
 		"formatTime":    func(int64) string { return "now" },
 		"formatBytes":   formatBytes,
 		"recipientList": func([]queueRecipient) string { return "recipient@example.com" },
@@ -408,14 +513,17 @@ func TestDashboardConfigurationAndCertificatePresentation(t *testing.T) {
 		return output.String()
 	}
 
-	dashboard := render("queue", pageData{Title: "Dashboard", ActivityChart: buildActivityChartView(make([]mailActivityBucket, 24))})
+	dashboard := render("queue", pageData{Title: "Dashboard", ActivityChart: buildActivityChartView(make([]mailActivityBucket, 24)), MailStats: mailStatisticsView{SESMonthLabel: "July", DeliveredMonth: 42, SESRecipientsMonth: 47, EstimatedSESCostMonth: "$0.0047"}})
 	if !strings.Contains(dashboard, "Last 24 hours") || !strings.Contains(dashboard, `class="activity-chart"`) || !strings.Contains(dashboard, "Queue information") {
 		t.Fatal("dashboard omitted the chart or queue information layout")
 	}
 	if strings.Contains(dashboard, "HTTPS certificate") || strings.Contains(dashboard, "Certificate status is unavailable") {
 		t.Fatal("dashboard still renders certificate status")
 	}
-	if strings.Contains(dashboard, "no telemetry or external assets") || !strings.Contains(dashboard, "SMTP Relay 0.11.0-test</footer>") {
+	if !strings.Contains(dashboard, "Estimated SES cost · July") || !strings.Contains(dashboard, "$0.0047") || !strings.Contains(dashboard, "42 messages · 47 billed recipients") {
+		t.Fatal("dashboard omitted the current-month SES cost estimate")
+	}
+	if strings.Contains(dashboard, "no telemetry or external assets") || !strings.Contains(dashboard, "SMTP Relay 0.12.0-test</footer>") {
 		t.Fatal("footer was not simplified")
 	}
 
@@ -773,7 +881,7 @@ func TestWriteUIPreview(t *testing.T) {
 		t.Skip("SMTP_ADMIN_PREVIEW_DIR is not set")
 	}
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.11.0-preview" },
+		"appVersion":    func() string { return "0.12.0-preview" },
 		"formatTime":    func(int64) string { return "2026-07-21 09:45 EDT" },
 		"formatBytes":   formatBytes,
 		"recipientList": func(recipients []queueRecipient) string { return recipients[0].Address },
@@ -814,7 +922,7 @@ func TestWriteUIPreview(t *testing.T) {
 		}},
 		"queue.html": {name: "queue", data: pageData{
 			Title: "Dashboard", CSRF: "preview", Authenticated: true, QueueCount: 2, QueueBytes: 14336, Deferred: 1, Held: 0, OldestQueued: "20m 0s",
-			MailStats: mailStatisticsView{Accepted24h: 31, Delivered1h: 6, Delivered24h: 27, Bounced24h: 1, Rejected24h: 2, DeferredAttempts24h: 3, P95DeliveryDelay: "1.8 s", LastSuccessfulRelay: "2026-07-21 09:44:12 EDT", LatestIssueCategory: "Upstream connection failure", LatestIssueTime: "2026-07-21 08:52:03 EDT", UpdatedAt: "2026-07-21 09:45:00 EDT"},
+			MailStats: mailStatisticsView{Accepted24h: 31, Delivered1h: 6, Delivered24h: 27, Bounced24h: 1, Rejected24h: 2, DeferredAttempts24h: 3, P95DeliveryDelay: "1.8 s", DeliveredMonth: 743, SESRecipientsMonth: 816, SESMonthLabel: "July", EstimatedSESCostMonth: "$0.0816", LastSuccessfulRelay: "2026-07-21 09:44:12 EDT", LatestIssueCategory: "Upstream connection failure", LatestIssueTime: "2026-07-21 08:52:03 EDT", UpdatedAt: "2026-07-21 09:45:00 EDT"},
 			ActivityChart: buildActivityChartView([]mailActivityBucket{
 				{Start: time.Date(2026, 7, 20, 10, 0, 0, 0, time.Local), Delivered: 1}, {Start: time.Date(2026, 7, 20, 11, 0, 0, 0, time.Local), Delivered: 3},
 				{Start: time.Date(2026, 7, 20, 12, 0, 0, 0, time.Local), Delivered: 7, Issues: 1}, {Start: time.Date(2026, 7, 20, 13, 0, 0, 0, time.Local), Delivered: 2},

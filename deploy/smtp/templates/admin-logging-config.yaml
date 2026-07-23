@@ -16,12 +16,12 @@ data:
     /var/log/smtp-admin/mail.log {
       copytruncate
       daily
-      rotate 2
+      rotate 35
       delaycompress
       compress
       missingok
       notifempty
-      maxage 3
+      maxage 40
     }
   logrotate.sh: |
     #!/bin/sh

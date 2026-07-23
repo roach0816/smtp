@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"compress/gzip"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -32,6 +33,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -42,11 +44,12 @@ import (
 )
 
 const (
-	passwordIterations = 600_000
-	sessionLifetime    = 8 * time.Hour
-	commandTimeout     = 15 * time.Second
-	mailLogPath        = "/var/log/smtp-admin/mail.log"
-	certificateName    = "smtp-relay-admin"
+	passwordIterations               = 600_000
+	sessionLifetime                  = 8 * time.Hour
+	commandTimeout                   = 15 * time.Second
+	mailLogPath                      = "/var/log/smtp-admin/mail.log"
+	certificateName                  = "smtp-relay-admin"
+	sesUSEast1OutboundUSDPerThousand = 0.10
 )
 
 // version is replaced at build time from the repository's VERSION file.
@@ -58,6 +61,7 @@ var (
 	timezonePattern        = regexp.MustCompile(`^[A-Za-z0-9_+./-]{1,80}$`)
 	restrictPattern        = regexp.MustCompile(`^[A-Za-z0-9_, ]{1,500}$`)
 	postfixDurationPattern = regexp.MustCompile(`^[0-9]+[smhdw]?$`)
+	mailLogSuffixPattern   = regexp.MustCompile(`^\.[0-9]+(?:\.gz)?$`)
 	queueIDPattern         = regexp.MustCompile(`^[A-Za-z0-9]{5,64}$`)
 	resourcePattern        = regexp.MustCompile(`^[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?$`)
 	queueManagerLogPattern = regexp.MustCompile(`(?i)\bpostfix/qmgr\[[0-9]+\]:\s+([a-z0-9]{5,64}):.*\bfrom=<([^>]*)>`)
@@ -209,6 +213,8 @@ type mailStatistics struct {
 	DeferredAttempts24h  int
 	P95DeliveryDelay     time.Duration
 	DeliveryDelaySamples int
+	DeliveredMonth       int
+	SESRecipientsMonth   int
 	LastSuccessfulRelay  time.Time
 	LatestIssue          mailIssue
 	HourlyActivity       []mailActivityBucket
@@ -220,17 +226,21 @@ type mailIssue struct {
 }
 
 type mailStatisticsView struct {
-	Accepted24h         int
-	Delivered1h         int
-	Delivered24h        int
-	Bounced24h          int
-	Rejected24h         int
-	DeferredAttempts24h int
-	P95DeliveryDelay    string
-	LastSuccessfulRelay string
-	LatestIssueCategory string
-	LatestIssueTime     string
-	UpdatedAt           string
+	Accepted24h           int
+	Delivered1h           int
+	Delivered24h          int
+	Bounced24h            int
+	Rejected24h           int
+	DeferredAttempts24h   int
+	P95DeliveryDelay      string
+	DeliveredMonth        int
+	SESRecipientsMonth    int
+	SESMonthLabel         string
+	EstimatedSESCostMonth string
+	LastSuccessfulRelay   string
+	LatestIssueCategory   string
+	LatestIssueTime       string
+	UpdatedAt             string
 }
 
 type queueSummary struct {
@@ -666,7 +676,7 @@ func (a *app) queueGet(w http.ResponseWriter, r *http.Request) {
 	session, _ := a.sessions.fromRequest(r)
 	now := time.Now()
 	messages, err := loadQueue(r.Context())
-	statistics, statsErr := collectMailStatistics(now, mailLogPath, mailLogPath+".1")
+	statistics, statsErr := collectMailStatistics(now, discoverMailLogs(mailLogPath)...)
 	queueStats := summarizeQueue(now, messages)
 	smtpAddress, smtpPort, endpointErr := a.kube.getServiceEndpoint(r.Context(), a.smtpService)
 	configSecret, _, configErr := a.kube.getSecret(r.Context(), a.configSecret)
@@ -1393,15 +1403,21 @@ func loadQueue(parent context.Context) ([]queueMessage, error) {
 	return messages, nil
 }
 
-// collectMailStatistics makes one streaming pass over the current and most
-// recently rotated Postfix logs. Message outcomes are de-duplicated by queue
-// ID, while retry and rejection records remain event counts.
+// collectMailStatistics makes one streaming pass over the retained Postfix
+// logs. Message outcomes are de-duplicated by queue ID, while recipient
+// handoffs, retry attempts, and rejection records remain event counts.
 func collectMailStatistics(now time.Time, paths ...string) (mailStatistics, error) {
 	cutoff24h := now.Add(-24 * time.Hour)
 	cutoff1h := now.Add(-time.Hour)
+	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
+	earliest := cutoff24h
+	if monthStart.Before(earliest) {
+		earliest = monthStart
+	}
 	accepted := make(map[string]struct{})
 	delivered24h := make(map[string]struct{})
 	delivered1h := make(map[string]struct{})
+	deliveredMonth := make(map[string]struct{})
 	deliveredAt := make(map[string]time.Time)
 	bounced := make(map[string]struct{})
 	issueTimes := make([]time.Time, 0)
@@ -1416,7 +1432,18 @@ func collectMailStatistics(now time.Time, paths ...string) (mailStatistics, erro
 			return mailStatistics{}, fmt.Errorf("read delivery statistics: %w", err)
 		}
 
-		scanner := bufio.NewScanner(file)
+		var reader io.Reader = file
+		var compressed *gzip.Reader
+		if strings.HasSuffix(path, ".gz") {
+			compressed, err = gzip.NewReader(file)
+			if err != nil {
+				_ = file.Close()
+				return mailStatistics{}, fmt.Errorf("read compressed delivery statistics: %w", err)
+			}
+			reader = compressed
+		}
+
+		scanner := bufio.NewScanner(reader)
 		scanner.Buffer(make([]byte, 64*1024), 1<<20)
 		for scanner.Scan() {
 			line := scanner.Text()
@@ -1425,17 +1452,27 @@ func collectMailStatistics(now time.Time, paths ...string) (mailStatistics, erro
 				continue
 			}
 			timestamp, err := time.Parse(time.RFC3339Nano, line[:separator])
-			if err != nil || timestamp.Before(cutoff24h) || timestamp.After(now) {
+			if err != nil || timestamp.Before(earliest) || timestamp.After(now) {
 				continue
 			}
+			within24h := !timestamp.Before(cutoff24h)
+			withinMonth := !timestamp.Before(monthStart)
 			message := line[separator+1:]
-			if match := queueManagerLogPattern.FindStringSubmatch(message); len(match) == 3 && match[2] != "" {
+			if match := queueManagerLogPattern.FindStringSubmatch(message); within24h && len(match) == 3 && match[2] != "" {
 				accepted[strings.ToUpper(match[1])] = struct{}{}
 			}
 
 			if match := deliveryLogPattern.FindStringSubmatch(message); len(match) == 3 {
 				queueID := strings.ToUpper(match[1])
-				switch strings.ToLower(match[2]) {
+				status := strings.ToLower(match[2])
+				if status == "sent" && withinMonth {
+					deliveredMonth[queueID] = struct{}{}
+					statistics.SESRecipientsMonth++
+				}
+				if !within24h {
+					continue
+				}
+				switch status {
 				case "sent":
 					delivered24h[queueID] = struct{}{}
 					if existing, ok := deliveredAt[queueID]; !ok || timestamp.Before(existing) {
@@ -1463,16 +1500,23 @@ func collectMailStatistics(now time.Time, paths ...string) (mailStatistics, erro
 				}
 			}
 
-			if rejectedLogPattern.MatchString(message) {
+			if within24h && rejectedLogPattern.MatchString(message) {
 				statistics.Rejected24h++
 				issueTimes = append(issueTimes, timestamp)
 				statistics.LatestIssue = newerIssue(statistics.LatestIssue, timestamp, classifyMailIssue(message, "rejected"))
 			}
 		}
 		scanErr := scanner.Err()
+		var compressedCloseErr error
+		if compressed != nil {
+			compressedCloseErr = compressed.Close()
+		}
 		closeErr := file.Close()
 		if scanErr != nil {
 			return mailStatistics{}, fmt.Errorf("scan delivery statistics: %w", scanErr)
+		}
+		if compressedCloseErr != nil {
+			return mailStatistics{}, fmt.Errorf("close compressed delivery statistics: %w", compressedCloseErr)
 		}
 		if closeErr != nil {
 			return mailStatistics{}, fmt.Errorf("close delivery statistics: %w", closeErr)
@@ -1481,11 +1525,31 @@ func collectMailStatistics(now time.Time, paths ...string) (mailStatistics, erro
 	statistics.Accepted24h = len(accepted)
 	statistics.Delivered1h = len(delivered1h)
 	statistics.Delivered24h = len(delivered24h)
+	statistics.DeliveredMonth = len(deliveredMonth)
 	statistics.Bounced24h = len(bounced)
 	statistics.P95DeliveryDelay = percentile95Duration(deliveryDelays)
 	statistics.DeliveryDelaySamples = len(deliveryDelays)
 	statistics.HourlyActivity = buildHourlyActivity(now, deliveredAt, issueTimes)
 	return statistics, nil
+}
+
+func discoverMailLogs(base string) []string {
+	matches, err := filepath.Glob(base + "*")
+	if err != nil {
+		return []string{base}
+	}
+	paths := make([]string, 0, len(matches))
+	for _, path := range matches {
+		suffix := strings.TrimPrefix(path, base)
+		if suffix == "" || mailLogSuffixPattern.MatchString(suffix) {
+			paths = append(paths, path)
+		}
+	}
+	sort.Strings(paths)
+	if len(paths) == 0 {
+		return []string{base}
+	}
+	return paths
 }
 
 func buildHourlyActivity(now time.Time, deliveredAt map[string]time.Time, issueTimes []time.Time) []mailActivityBucket {
@@ -1609,17 +1673,21 @@ func summarizeQueue(now time.Time, messages []queueMessage) queueSummary {
 
 func buildMailStatisticsView(now time.Time, statistics mailStatistics) mailStatisticsView {
 	view := mailStatisticsView{
-		Accepted24h:         statistics.Accepted24h,
-		Delivered1h:         statistics.Delivered1h,
-		Delivered24h:        statistics.Delivered24h,
-		Bounced24h:          statistics.Bounced24h,
-		Rejected24h:         statistics.Rejected24h,
-		DeferredAttempts24h: statistics.DeferredAttempts24h,
-		P95DeliveryDelay:    "No data",
-		LastSuccessfulRelay: "Never",
-		LatestIssueCategory: "No issues observed",
-		LatestIssueTime:     "None in the last 24 hours",
-		UpdatedAt:           formatDashboardTime(now),
+		Accepted24h:           statistics.Accepted24h,
+		Delivered1h:           statistics.Delivered1h,
+		Delivered24h:          statistics.Delivered24h,
+		Bounced24h:            statistics.Bounced24h,
+		Rejected24h:           statistics.Rejected24h,
+		DeferredAttempts24h:   statistics.DeferredAttempts24h,
+		P95DeliveryDelay:      "No data",
+		DeliveredMonth:        statistics.DeliveredMonth,
+		SESRecipientsMonth:    statistics.SESRecipientsMonth,
+		SESMonthLabel:         now.Format("January"),
+		EstimatedSESCostMonth: formatEstimatedSESCost(statistics.SESRecipientsMonth),
+		LastSuccessfulRelay:   "Never",
+		LatestIssueCategory:   "No issues observed",
+		LatestIssueTime:       "None in the last 24 hours",
+		UpdatedAt:             formatDashboardTime(now),
 	}
 	if statistics.DeliveryDelaySamples > 0 {
 		view.P95DeliveryDelay = formatCompactDuration(statistics.P95DeliveryDelay)
@@ -1632,6 +1700,14 @@ func buildMailStatisticsView(now time.Time, statistics mailStatistics) mailStati
 		view.LatestIssueTime = formatDashboardTime(statistics.LatestIssue.OccurredAt)
 	}
 	return view
+}
+
+func formatEstimatedSESCost(recipients int) string {
+	cost := float64(recipients) * sesUSEast1OutboundUSDPerThousand / 1000
+	if cost == 0 || cost >= 0.01 {
+		return fmt.Sprintf("$%.2f", cost)
+	}
+	return fmt.Sprintf("$%.4f", cost)
 }
 
 func buildActivityChartView(activity []mailActivityBucket) activityChartView {
