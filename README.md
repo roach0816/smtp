@@ -306,12 +306,27 @@ git add -A && git commit -m "feat: release X.Y.Z"
 git push -u origin release/X.Y.Z
 gh workflow run admin-image.yml --ref release/X.Y.Z
 
-# Waits for the build; main is pushed only if it succeeds.
-sleep 20
-run_id=$(gh run list --workflow admin-image.yml --branch release/X.Y.Z \
-  --event workflow_dispatch --limit 1 --json databaseId --jq '.[0].databaseId') &&
-  [ -n "$run_id" ] && gh run watch "$run_id" --exit-status &&
+```
+
+GitHub's filtered run searches can lag, so match the run by commit instead.
+`main` is pushed only if the build succeeds:
+
+```sh
+sha=$(git rev-parse HEAD)
+run_id=
+for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+  run_id=$(gh run list --workflow admin-image.yml --limit 20 \
+    --json databaseId,headSha --jq "[.[] | select(.headSha == \"$sha\")][0].databaseId // empty")
+  [ -n "$run_id" ] && break
+  sleep 5
+done
+if [ -z "$run_id" ]; then
+  echo "No build found for $sha; main was not pushed."
+elif gh run watch "$run_id" --exit-status; then
   git switch main && git merge --ff-only release/X.Y.Z && git push origin main
+else
+  echo "Build failed; main was not pushed."
+fi
 ```
 
 ## Zabbix monitoring
