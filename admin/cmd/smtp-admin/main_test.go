@@ -502,7 +502,7 @@ func TestSummarizeQueue(t *testing.T) {
 
 func TestTemplatesRender(t *testing.T) {
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.14.0-test" },
+		"appVersion":    func() string { return "0.15.0-test" },
 		"formatTime":    func(int64) string { return "now" },
 		"formatBytes":   formatBytes,
 		"formatAge":     func(int64) string { return "20m" },
@@ -532,7 +532,7 @@ func TestTemplatesRender(t *testing.T) {
 
 func TestDashboardConfigurationAndCertificatePresentation(t *testing.T) {
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.14.0-test" },
+		"appVersion":    func() string { return "0.15.0-test" },
 		"formatTime":    func(int64) string { return "now" },
 		"formatBytes":   formatBytes,
 		"formatAge":     func(int64) string { return "20m" },
@@ -565,7 +565,7 @@ func TestDashboardConfigurationAndCertificatePresentation(t *testing.T) {
 	if !strings.Contains(dashboard, "Previous 24h: 10") || !strings.Contains(dashboard, "Same point in June: $0.0052") || !strings.Contains(dashboard, "trend-down") {
 		t.Fatal("dashboard omitted period comparisons")
 	}
-	if strings.Contains(dashboard, "no telemetry or external assets") || !strings.Contains(dashboard, "SMTP Relay 0.14.0-test</footer>") {
+	if strings.Contains(dashboard, "no telemetry or external assets") || !strings.Contains(dashboard, "SMTP Relay 0.15.0-test</footer>") {
 		t.Fatal("footer was not simplified")
 	}
 
@@ -933,7 +933,7 @@ func TestWriteUIPreview(t *testing.T) {
 		t.Skip("SMTP_ADMIN_PREVIEW_DIR is not set")
 	}
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.14.0-preview" },
+		"appVersion":    func() string { return "0.15.0-preview" },
 		"formatTime":    func(int64) string { return "2026-07-21 09:45 EDT" },
 		"formatBytes":   formatBytes,
 		"formatAge":     func(int64) string { return "20m" },

@@ -2,7 +2,7 @@
 
 This repository deploys a Postfix-to-Amazon-SES relay through Rancher
 Continuous Delivery (Fleet), together with a small local administration UI.
-The current application release is **0.14.0**.
+The current application release is **0.15.0**.
 The UI provides:
 
 1. A first-run configuration wizard and ongoing configuration editor.
@@ -37,7 +37,7 @@ external identity provider, analytics, or telemetry.
 - Metrics Service: `ClusterIP`, TCP/9154, inside the cluster only
 - Queue: 1 Gi persistent volume
 - Postfix image: `boky/postfix:5.1.0`, including native ARM64 support
-- Admin image: `ghcr.io/roach0816/smtp-admin:0.14.0`
+- Admin image: `ghcr.io/roach0816/smtp-admin:0.15.0`
 
 The pinned upstream Postfix chart is vendored at
 `deploy/smtp/charts/mail-5.1.0.tgz`. Rancher Fleet requires local Helm-chart
@@ -86,7 +86,7 @@ Pushing the `admin/` directory to `main` starts
 ARM64/AMD64 image to:
 
 ```text
-ghcr.io/roach0816/smtp-admin:0.14.0
+ghcr.io/roach0816/smtp-admin:0.15.0
 ```
 
 Before deploying, confirm the workflow completed and make the GHCR package
@@ -257,11 +257,11 @@ relay available until the DNS TTL expires and clients are verified.
   `smtp-relay-0`. Kubernetes cannot restrict a Secret `create` request by
   resource name, so create permission applies to the otherwise dedicated
   `smtp` namespace.
-- The admin sidecar runs as root, drops all Linux capabilities, disallows
-  privilege escalation, and uses a read-only root filesystem. The pod adds the
-  `postdrop` supplemental group so it can still read and flush the queue.
-  Hold, release, requeue, and delete use `postsuper`, which additionally needs
-  the `SETUID` and `SETGID` capabilities; they are not granted by default.
+- The admin sidecar runs as root, disallows privilege escalation, and uses a
+  read-only root filesystem. It drops every Linux capability except `SETUID`
+  and `SETGID`, which `postsuper` needs to become the postfix user before it
+  holds, releases, requeues, or deletes a message. The pod adds the `postdrop`
+  supplemental group so the sidecar can read and flush the queue.
 - The metrics listener serves only `/metrics`, with no login. It publishes
   totals and fixed issue labels, never addresses, domains, queue identifiers,
   or log text. Any pod in the cluster can read it.
@@ -289,12 +289,10 @@ the root value. Run this before committing a release:
 ```
 
 The image workflow runs the same check and refuses to publish mismatched or
-malformed versions. Release `0.14.0` is a MINOR increment from `0.13.0`. It
-adds the metrics endpoint, Zabbix discovery template, and Monitoring page;
-redesigns the interface with light and dark themes; and grants the pod the
-`postdrop` group so the sidecar can read the queue. Deferrals logged by
-Postfix's `error` transport, which it uses while SES is unreachable, are now
-counted as deferred attempts.
+malformed versions. Release `0.15.0` is a MINOR increment from `0.14.0`. It
+adds a Zabbix 8.0 edition of the monitoring templates alongside the 7.x one,
+and grants the sidecar the two capabilities that the hold, release, requeue, and
+delete actions need.
 
 ### Releasing without a deployment gap
 
@@ -307,19 +305,33 @@ git switch -c release/X.Y.Z
 git add -A && git commit -m "feat: release X.Y.Z"
 git push -u origin release/X.Y.Z
 gh workflow run admin-image.yml --ref release/X.Y.Z
-sleep 10
-gh run watch --exit-status "$(gh run list --workflow admin-image.yml \
-  --branch release/X.Y.Z --limit 1 --json databaseId --jq '.[0].databaseId')"
-git switch main && git merge --ff-only release/X.Y.Z && git push origin main
+
+# Waits for the build; main is pushed only if it succeeds.
+sleep 20
+run_id=$(gh run list --workflow admin-image.yml --branch release/X.Y.Z \
+  --event workflow_dispatch --limit 1 --json databaseId --jq '.[0].databaseId') &&
+  [ -n "$run_id" ] && gh run watch "$run_id" --exit-status &&
+  git switch main && git merge --ff-only release/X.Y.Z && git push origin main
 ```
 
 ## Zabbix monitoring
 
 The admin sidecar serves Prometheus-format metrics on TCP/9154 through the
-`smtp-relay-metrics` Service. Two templates in
-[`smtp-relay-zabbix-7.0.yaml`](admin/cmd/smtp-admin/zabbix/smtp-relay-zabbix-7.0.yaml)
-use them. The file imports into Zabbix 7.0 LTS and 8.0 LTS, and is also
-available from the **Monitoring** page.
+`smtp-relay-metrics` Service. Download the template file for your Zabbix version
+from the **Monitoring** page, or take it from
+[`admin/cmd/smtp-admin/zabbix`](admin/cmd/smtp-admin/zabbix):
+
+| | Zabbix 7.0 to 7.4 | Zabbix 8.0 |
+| --- | --- | --- |
+| File | `smtp-relay-zabbix-7.0.yaml` | `smtp-relay-zabbix-8.0.yaml` |
+| Items, triggers, thresholds | Same | Same |
+| Host Wizard | No | Yes, with labelled settings |
+| Kubernetes API certificate check | Not verified | Verified by default |
+| Dashboard | Graphs | Status tiles, problems, honeycombs, graphs, item cards |
+
+Both use the same identifiers. After upgrading Zabbix, import the 8.0 file over
+the 7.0 one with **Update existing** and **Create new** selected; history and
+the discovered host are kept. Each file contains two templates:
 
 | Template | Purpose |
 | --- | --- |
@@ -327,8 +339,9 @@ available from the **Monitoring** page.
 | `SMTP relay by HTTP` | Items, triggers, graphs, and dashboard; linked to the discovered host automatically |
 
 1. In Zabbix, open **Data collection → Templates → Import** and import the file.
-2. Open the existing host that carries the `Kubernetes cluster state by HTTP`
-   or `Kubernetes nodes by HTTP` template and also link
+2. Open the existing host that carries `Kubernetes Cluster by HTTP` (8.0), or the
+   older `Kubernetes cluster state by HTTP` or `Kubernetes nodes by HTTP`
+   template, and also link
    `SMTP relay Kubernetes discovery by HTTP`. It reuses that host's
    `{$KUBE.API.URL}` and `{$KUBE.API.TOKEN}` macros, and the list permission on
    Services that the Zabbix Helm chart already grants.
@@ -339,6 +352,18 @@ Discovered hosts inherit the proxy of the Kubernetes host. A Zabbix proxy in
 the cluster can reach the ClusterIP Service directly. If Zabbix polls from
 outside the cluster, set `monitoring.service.type: LoadBalancer` with the same
 MetalLB annotations as `adminService`; discovery then uses that address.
+
+### Certificate verification in Zabbix 8.0
+
+The 8.0 edition checks the Kubernetes API certificate before sending the API
+token, controlled by `{$HTTP.TLS.VERIFY}` (`full`, `peer`, or `none`) like the
+official 8.0 templates. K3s signs its API certificate with a private CA. If the
+discovery rule reports `SSL certificate ... verify result`, either add the K3s
+CA (`/var/lib/rancher/k3s/server/tls/server-ca.crt`) to the trusted CAs of the
+Zabbix server or proxy, or set `{$HTTP.TLS.VERIFY:"SMTP relay"}` to `none` on the
+Kubernetes host. A failed check does not remove hosts already discovered.
+
+### Alerts
 
 | Problem | Severity | Default condition |
 | --- | --- | --- |
@@ -358,6 +383,10 @@ Held messages never raise queue alerts. Related problems depend on each other,
 so one outage does not produce a page of alerts. Every threshold is a
 `{$SMTP.*}` macro; tune one issue category with a macro context such as
 `{$SMTP.ISSUES.WARN:"DNS resolution failure"}`.
+
+Both files are generated by
+[`scripts/generate-zabbix-templates.py`](scripts/generate-zabbix-templates.py);
+edit that script rather than the YAML.
 
 To check the endpoint directly:
 

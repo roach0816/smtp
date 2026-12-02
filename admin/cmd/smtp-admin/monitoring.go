@@ -24,7 +24,6 @@ const (
 	metricsCacheLifetime = 10 * time.Second
 	smtpProbeTimeout     = 5 * time.Second
 	spoolPath            = "/var/spool/postfix"
-	zabbixTemplateFile   = "zabbix/smtp-relay-zabbix-7.0.yaml"
 
 	// These mirror the default macros in the Zabbix template so the dashboard
 	// and Zabbix describe the relay the same way.
@@ -37,6 +36,12 @@ const (
 
 //go:embed zabbix/*.yaml
 var zabbixFiles embed.FS
+
+// zabbixTemplates maps the version in the download URL to an embedded file.
+var zabbixTemplates = map[string]string{
+	"7.0": "smtp-relay-zabbix-7.0.yaml",
+	"8.0": "smtp-relay-zabbix-8.0.yaml",
+}
 
 var (
 	postfixQueueNames = []string{"active", "deferred", "hold", "incoming", "maildrop"}
@@ -460,13 +465,18 @@ func (a *app) monitoringGet(w http.ResponseWriter, r *http.Request) {
 	}, http.StatusOK)
 }
 
-func (a *app) zabbixTemplate(w http.ResponseWriter, _ *http.Request) {
-	content, err := zabbixFiles.ReadFile(zabbixTemplateFile)
+func (a *app) zabbixTemplate(w http.ResponseWriter, r *http.Request) {
+	filename, ok := zabbixTemplates[r.PathValue("version")]
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	content, err := zabbixFiles.ReadFile("zabbix/" + filename)
 	if err != nil {
 		http.Error(w, "Zabbix template is unavailable", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
-	w.Header().Set("Content-Disposition", `attachment; filename="smtp-relay-zabbix-7.0.yaml"`)
+	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
 	_, _ = w.Write(content)
 }

@@ -2,7 +2,7 @@ global:
   smtpAdmin:
     image:
       repository: ghcr.io/roach0816/smtp-admin
-      tag: "0.14.0"
+      tag: "0.15.0"
       pullPolicy: IfNotPresent
     listenAddress: ":8443"
     httpListenAddress: ":8080"
@@ -342,6 +342,11 @@ mail:
         capabilities:
           drop:
             - ALL
+          # postsuper switches to the postfix user before it holds, releases,
+          # requeues, or deletes a message.
+          add:
+            - SETGID
+            - SETUID
       volumeMounts:
         - name: smtp-relay
           mountPath: /var/spool/postfix

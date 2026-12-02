@@ -344,7 +344,7 @@ func main() {
 	mux.HandleFunc("POST /certificate/renew", a.requireAuth(a.certificateRenew))
 	mux.HandleFunc("POST /certificate/remove", a.requireAuth(a.certificateRemove))
 	mux.HandleFunc("GET /monitoring", a.requireAuth(a.monitoringGet))
-	mux.HandleFunc("GET /monitoring/zabbix-template.yaml", a.requireAuth(a.zabbixTemplate))
+	mux.HandleFunc("GET /monitoring/zabbix/{version}", a.requireAuth(a.zabbixTemplate))
 	mux.HandleFunc("GET /certificate", a.requireAuth(a.certificateGet))
 	mux.HandleFunc("POST /certificate", a.requireAuth(a.certificatePost))
 

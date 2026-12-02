@@ -8,7 +8,8 @@
     </div>
     <div class="page-actions">
       <a class="button" href="/monitoring">{{template "icon" "refresh"}}Refresh</a>
-      <a class="button primary" href="/monitoring/zabbix-template.yaml" download>{{template "icon" "download"}}Zabbix template</a>
+      <a class="button" href="/monitoring/zabbix/7.0" download>{{template "icon" "download"}}Zabbix 7.x template</a>
+      <a class="button primary" href="/monitoring/zabbix/8.0" download>{{template "icon" "download"}}Zabbix 8.0 template</a>
     </div>
   </div>
   {{template "alerts" .}}
@@ -27,8 +28,8 @@
     <article class="card">
       <h2>Connect Zabbix</h2>
       <ol class="step-list">
-        <li>Download the template and import it in Zabbix 7.0 or later under <strong>Data collection → Templates → Import</strong>.</li>
-        <li>Link <strong>SMTP relay Kubernetes discovery by HTTP</strong> to the host that already carries your Kubernetes templates.</li>
+        <li>Download the template for your Zabbix version and import it under <strong>Data collection → Templates → Import</strong>.</li>
+        <li>Link <strong>SMTP relay Kubernetes discovery by HTTP</strong> to the host that already carries your Kubernetes templates. In Zabbix 8.0 you can use the <strong>Host Wizard</strong>.</li>
         <li>Zabbix finds the metrics Service, creates an <strong>SMTP relay</strong> host, and starts alerting.</li>
       </ol>
       <p class="muted">Tune thresholds with the <code>{$SMTP.*}</code> macros on the discovered host.</p>

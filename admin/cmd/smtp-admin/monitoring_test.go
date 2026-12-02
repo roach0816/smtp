@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -291,25 +292,54 @@ func TestMetricsHandlerCachesAndExposesOnlyMetrics(t *testing.T) {
 	}
 }
 
-func TestZabbixTemplateMatchesExportedMetrics(t *testing.T) {
-	content, err := zabbixFiles.ReadFile(zabbixTemplateFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	template := string(content)
-	for _, line := range strings.Split(formatMetrics(healthySnapshot(time.Now())), "\n") {
-		if name, found := strings.CutPrefix(line, "# TYPE "); found {
-			if name = strings.Fields(name)[0]; !strings.Contains(template, name) {
-				t.Errorf("Zabbix template does not collect %s", name)
+func TestZabbixTemplatesMatchExportedMetrics(t *testing.T) {
+	service, serviceErr := os.ReadFile("../../../deploy/smtp/templates/metrics-service.yaml")
+	uuidPattern := regexp.MustCompile(`uuid: '?([0-9a-f]{32})`)
+	uuids := make(map[string]map[string]bool)
+	for version, filename := range zabbixTemplates {
+		content, err := zabbixFiles.ReadFile("zabbix/" + filename)
+		if err != nil {
+			t.Fatal(err)
+		}
+		template := string(content)
+		if !regexp.MustCompile(`version: '?` + regexp.QuoteMeta(version)).MatchString(template) {
+			t.Errorf("%s does not declare export version %s", filename, version)
+		}
+		for _, line := range strings.Split(formatMetrics(healthySnapshot(time.Now())), "\n") {
+			if name, found := strings.CutPrefix(line, "# TYPE "); found {
+				if name = strings.Fields(name)[0]; !strings.Contains(template, name) {
+					t.Errorf("%s does not collect %s", filename, name)
+				}
 			}
 		}
+		if serviceErr == nil && (!strings.Contains(string(service), "app.kubernetes.io/component: metrics") || !strings.Contains(template, "app.kubernetes.io/name=smtp-relay,app.kubernetes.io/component=metrics")) {
+			t.Errorf("%s discovery selector does not match the metrics Service labels", filename)
+		}
+		uuids[version] = make(map[string]bool)
+		for _, match := range uuidPattern.FindAllStringSubmatch(template, -1) {
+			uuids[version][match[1]] = true
+		}
 	}
-	service, err := os.ReadFile("../../../deploy/smtp/templates/metrics-service.yaml")
-	if err != nil {
-		t.Skip("chart is not part of this build context")
+	// Shared identifiers let an 8.0 import upgrade the 7.0 template in place.
+	for uuid := range uuids["7.0"] {
+		if !uuids["8.0"][uuid] {
+			t.Errorf("8.0 template lost identifier %s", uuid)
+		}
 	}
-	if !strings.Contains(string(service), "app.kubernetes.io/component: metrics") || !strings.Contains(template, "app.kubernetes.io/name=smtp-relay,app.kubernetes.io/component=metrics") {
-		t.Fatal("Zabbix discovery selector does not match the metrics Service labels")
+}
+
+func TestZabbixTemplateDownload(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /monitoring/zabbix/{version}", (&app{}).zabbixTemplate)
+	for version, want := range map[string]int{"7.0": http.StatusOK, "8.0": http.StatusOK, "9.0": http.StatusNotFound} {
+		recorder := httptest.NewRecorder()
+		mux.ServeHTTP(recorder, &http.Request{Method: http.MethodGet, URL: &url.URL{Path: "/monitoring/zabbix/" + version}})
+		if recorder.Code != want {
+			t.Fatalf("version %s returned %d, want %d", version, recorder.Code, want)
+		}
+		if recorder.Code == http.StatusOK && !strings.Contains(recorder.Header().Get("Content-Disposition"), version+".yaml") {
+			t.Fatalf("version %s filename = %q", version, recorder.Header().Get("Content-Disposition"))
+		}
 	}
 }
 
