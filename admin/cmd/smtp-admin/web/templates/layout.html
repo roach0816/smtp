@@ -1,42 +1,85 @@
+{{define "icon"}}<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+{{- if eq . "dashboard"}}<path d="M4 13h6V4H4zM14 20h6V4h-6zM4 20h6v-3H4z"/>
+{{- else if eq . "monitoring"}}<path d="M3 12h4l3 8 4-16 3 8h4"/>
+{{- else if eq . "config"}}<path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/>
+{{- else if eq . "certificate"}}<path d="M12 3 5 6v6c0 4.5 3 7.5 7 9 4-1.5 7-4.5 7-9V6z"/><path d="m9 12 2 2 4-4"/>
+{{- else if eq . "signout"}}<path d="M10 4H5v16h5M15 8l4 4-4 4M19 12H9"/>
+{{- else if eq . "refresh"}}<path d="M20 11a8 8 0 0 0-14.3-4L4 9M4 4v5h5M4 13a8 8 0 0 0 14.3 4L20 15M20 20v-5h-5"/>
+{{- else if eq . "send"}}<path d="m4 12 16-8-6 16-3-7z"/>
+{{- else if eq . "download"}}<path d="M12 4v11M7 11l5 5 5-5M5 20h14"/>
+{{- else if eq . "check"}}<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>
+{{- else}}<path d="M12 4 2.5 20h19zM12 10v4M12 17v.1"/>{{end -}}
+</svg>{{end}}
+
 {{define "head"}}
 <!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>{{.Title}} · SMTP Relay</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
-  <link rel="stylesheet" href="/static/style.css">
-  <script src="/static/app.js" defer></script>
+  <link rel="stylesheet" href="/static/style.css?v={{appVersion}}">
+  <script src="/static/app.js?v={{appVersion}}" defer></script>
 </head>
 <body{{if .AutoRefresh}} data-auto-refresh="5000"{{end}}>
-<header class="site-header">
-  <a class="brand" href="/">SMTP Relay</a>
-  {{if .Authenticated}}
-  <nav>
-    <a href="/queue">Dashboard</a>
-    <a href="/config">Configuration</a>
-    <a href="/certificate">Certificate</a>
-    <form method="post" action="/logout" class="inline-form">
-      <input type="hidden" name="csrf" value="{{.CSRF}}">
-      <button class="link-button" type="submit">Sign out</button>
-    </form>
+<a class="skip-link" href="#content">Skip to content</a>
+{{if .Authenticated}}
+<div class="app-shell">
+<header class="sidebar">
+  <a class="brand" href="/"><img src="/static/favicon.svg" alt="">SMTP Relay</a>
+  <nav aria-label="Main">
+    <a href="/queue"{{if eq .Title "Dashboard"}} aria-current="page"{{end}}>{{template "icon" "dashboard"}}Dashboard</a>
+    <a href="/monitoring"{{if eq .Title "Monitoring"}} aria-current="page"{{end}}>{{template "icon" "monitoring"}}Monitoring</a>
+    <a href="/config"{{if eq .Title "Configuration"}} aria-current="page"{{end}}>{{template "icon" "config"}}Configuration</a>
+    <a href="/certificate"{{if eq .Title "HTTPS certificate"}} aria-current="page"{{end}}>{{template "icon" "certificate"}}Certificate</a>
   </nav>
-  {{end}}
+  <div class="sidebar-end">
+    <form method="post" action="/logout">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <button class="link-button" type="submit">{{template "icon" "signout"}}Sign out</button>
+    </form>
+    <footer class="site-footer">SMTP Relay {{appVersion}}</footer>
+  </div>
 </header>
-<main class="container">
+{{else}}
+<div class="centered-shell">
+{{end}}
+<main class="container" id="content">
 {{end}}
 
 {{define "foot"}}
 </main>
-<footer>SMTP Relay {{appVersion}}</footer>
+{{if not .Authenticated}}<footer class="site-footer">SMTP Relay {{appVersion}}</footer>{{end}}
+</div>
+<dialog id="confirm-dialog" aria-labelledby="confirm-title">
+  <form method="dialog">
+    <h2 id="confirm-title">Please confirm</h2>
+    <p id="confirm-message"></p>
+    <div class="dialog-actions">
+      <button value="cancel" autofocus>Cancel</button>
+      <button value="confirm" class="primary">Continue</button>
+    </div>
+  </form>
+</dialog>
 </body>
 </html>
 {{end}}
 
 {{define "alerts"}}
-{{if .Error}}<div class="alert error" role="alert">{{.Error}}</div>{{end}}
-{{if .Notice}}<div class="alert success" role="status">{{.Notice}}</div>{{end}}
+{{if .Error}}<div class="alert error" role="alert">{{template "icon" "alert"}}<span>{{.Error}}</span></div>{{end}}
+{{if .Notice}}<div class="alert success" role="status">{{template "icon" "check"}}<span>{{.Notice}}</span></div>{{end}}
+{{end}}
+
+{{define "health"}}
+{{if .Health.State}}
+<div class="health-banner {{.Health.Class}}" role="status">
+  {{template "icon" .Health.Icon}}
+  <div><strong>{{.Health.State}}</strong><p>{{.Health.Detail}}</p></div>
+  {{if eq .Title "Dashboard"}}<a href="/monitoring">View checks</a>{{end}}
+</div>
+{{end}}
 {{end}}
 
 {{define "smtp_fields"}}

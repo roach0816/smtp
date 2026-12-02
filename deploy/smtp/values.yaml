@@ -2,10 +2,11 @@ global:
   smtpAdmin:
     image:
       repository: ghcr.io/roach0816/smtp-admin
-      tag: "0.13.0"
+      tag: "0.14.0"
       pullPolicy: IfNotPresent
     listenAddress: ":8443"
     httpListenAddress: ":8080"
+    metricsListenAddress: ":9154"
     configSecret: smtp-runtime-config
     authSecret: smtp-admin-auth
     tlsSecret: smtp-admin-tls
@@ -35,6 +36,24 @@ adminService:
   annotations:
     metallb.io/allow-shared-ip: smtp-relay
     metallb.io/loadBalancerIPs: "10.10.0.33"
+
+# Read-only queue and delivery metrics for Zabbix (or any Prometheus-format
+# scraper). ClusterIP keeps them inside the cluster, which suits a Zabbix proxy
+# deployed by the Zabbix Helm chart. If Zabbix polls from outside the cluster,
+# set type to LoadBalancer and add the same MetalLB annotations that
+# adminService uses; discovery then switches to the LoadBalancer address.
+monitoring:
+  enabled: true
+  service:
+    type: ClusterIP
+    port: 9154
+    labels: {}
+    annotations: {}
+    # Applied only when type is LoadBalancer. Narrow to the Zabbix address.
+    loadBalancerSourceRanges:
+      - 10.0.0.0/8
+      - 172.16.0.0/12
+      - 192.168.0.0/16
 
 mail:
   fullnameOverride: smtp-relay
@@ -157,6 +176,14 @@ mail:
     create: true
     name: smtp-relay
 
+  pod:
+    securityContext:
+      # The postdrop group of the pinned boky/postfix image. The admin sidecar
+      # drops all capabilities and cannot use postqueue's setgid bit, so it
+      # needs this membership to read queue depth and request a flush.
+      supplementalGroups:
+        - 103
+
   service:
     type: LoadBalancer
     port: 25
@@ -220,7 +247,8 @@ mail:
 
   # Persist a compact plain-text delivery log beside the Postfix queue. The
   # admin sidecar streams the retained daily logs for its rolling activity and
-  # current-month SES estimate; no database or metrics exporter is required.
+  # current-month SES estimate, and tails it for the monitoring metrics; no
+  # database or separate metrics exporter is required.
   extraVolumeMounts:
     - name: smtp-relay
       mountPath: /var/log/smtp-admin
@@ -256,6 +284,10 @@ mail:
           value: {{ .Values.global.smtpAdmin.listenAddress | quote }}
         - name: HTTP_LISTEN_ADDRESS
           value: {{ .Values.global.smtpAdmin.httpListenAddress | quote }}
+        - name: METRICS_LISTEN_ADDRESS
+          value: {{ .Values.global.smtpAdmin.metricsListenAddress | quote }}
+        - name: METRICS_URL
+          value: http://smtp-relay-metrics.{{ .Release.Namespace }}.svc:9154/metrics
         - name: TLS_CERT_FILE
           value: /var/run/smtp-admin-tls/tls.crt
         - name: TLS_KEY_FILE
@@ -286,6 +318,9 @@ mail:
           protocol: TCP
         - name: http-redirect
           containerPort: 8080
+          protocol: TCP
+        - name: metrics
+          containerPort: 9154
           protocol: TCP
       readinessProbe:
         httpGet:

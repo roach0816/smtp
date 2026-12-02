@@ -1,11 +1,11 @@
 {{define "setup"}}
 {{template "head" .}}
 <section class="narrow">
-  <p class="eyebrow">First run</p>
+  <img class="login-mark" src="/static/favicon.svg" alt="">
   <h1>Configure your SMTP relay</h1>
   <p class="lede">These settings are written to Kubernetes Secrets in the cluster. None of the submitted values are committed to Git.</p>
   {{template "alerts" .}}
-  <form method="post" action="/setup" class="stack">
+  <form method="post" action="/setup" class="stack setup-fields">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     <fieldset>
       <legend>Administrator</legend>

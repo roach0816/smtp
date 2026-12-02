@@ -2,7 +2,7 @@
 
 This repository deploys a Postfix-to-Amazon-SES relay through Rancher
 Continuous Delivery (Fleet), together with a small local administration UI.
-The current application release is **0.13.0**.
+The current application release is **0.14.0**.
 The UI provides:
 
 1. A first-run configuration wizard and ongoing configuration editor.
@@ -10,6 +10,7 @@ The UI provides:
    delete individual messages.
 3. Lightweight queue, delivery, rejection, delay, and relay-health statistics.
 4. cert-manager certificate configuration, status, renewal, and removal.
+5. Relay health checks and metrics for Zabbix, with automatic discovery.
 
 No SMTP configuration, SES credential, or administrator password is committed
 to Git. The wizard stores runtime values in Kubernetes Secrets inside the
@@ -33,9 +34,10 @@ external identity provider, analytics, or telemetry.
 - Helm release and StatefulSet: `smtp-relay`
 - SMTP Service: `LoadBalancer`, TCP/25 externally to TCP/587 in Postfix
 - Admin Service: `LoadBalancer`, HTTP/TCP 80 redirecting to HTTPS/TCP 443
+- Metrics Service: `ClusterIP`, TCP/9154, inside the cluster only
 - Queue: 1 Gi persistent volume
 - Postfix image: `boky/postfix:5.1.0`, including native ARM64 support
-- Admin image: `ghcr.io/roach0816/smtp-admin:0.13.0`
+- Admin image: `ghcr.io/roach0816/smtp-admin:0.14.0`
 
 The pinned upstream Postfix chart is vendored at
 `deploy/smtp/charts/mail-5.1.0.tgz`. Rancher Fleet requires local Helm-chart
@@ -84,7 +86,7 @@ Pushing the `admin/` directory to `main` starts
 ARM64/AMD64 image to:
 
 ```text
-ghcr.io/roach0816/smtp-admin:0.13.0
+ghcr.io/roach0816/smtp-admin:0.14.0
 ```
 
 Before deploying, confirm the workflow completed and make the GHCR package
@@ -155,7 +157,7 @@ resource name. Creating the issuer itself depends on the DNS provider hosting
 the domain. Provider credentials remain in cert-manager's Kubernetes Secrets
 and are neither shown in the SMTP interface nor committed to this repository.
 
-The Certificate and Queue pages show readiness, issuer, DNS names, expiration,
+The Certificate page shows readiness, issuer, DNS names, expiration,
 and scheduled renewal time. **Renew now** uses the same status-subresource
 operation as `cmctl renew`. **Remove certificate** deletes both the UI-managed
 Certificate and its issued Secret, then restarts with the self-signed fallback.
@@ -255,9 +257,14 @@ relay available until the DNS TTL expires and clients are verified.
   `smtp-relay-0`. Kubernetes cannot restrict a Secret `create` request by
   resource name, so create permission applies to the otherwise dedicated
   `smtp` namespace.
-- The admin sidecar must run as root because `postsuper` requires queue-owner
-  privileges. It drops Linux capabilities, disallows privilege escalation,
-  and uses a read-only root filesystem.
+- The admin sidecar runs as root, drops all Linux capabilities, disallows
+  privilege escalation, and uses a read-only root filesystem. The pod adds the
+  `postdrop` supplemental group so it can still read and flush the queue.
+  Hold, release, requeue, and delete use `postsuper`, which additionally needs
+  the `SETUID` and `SETGID` capabilities; they are not granted by default.
+- The metrics listener serves only `/metrics`, with no login. It publishes
+  totals and fixed issue labels, never addresses, domains, queue identifiers,
+  or log text. Any pod in the cluster can read it.
 
 LAN-only is not a substitute for a firewall. Do not publish ports 25, 80, or 443
 through a router, public load balancer, tunnel, or reverse proxy without
@@ -282,10 +289,82 @@ the root value. Run this before committing a release:
 ```
 
 The image workflow runs the same check and refuses to publish mismatched or
-malformed versions. Release `0.13.0` is a MINOR increment from `0.12.0`. It
-adds previous-period comparisons for 24-hour deliveries and current-month SES
-costs, extends compressed log retention for the month-over-month comparison,
-and aligns configuration cards and controls into a consistent professional grid.
+malformed versions. Release `0.14.0` is a MINOR increment from `0.13.0`. It
+adds the metrics endpoint, Zabbix discovery template, and Monitoring page;
+redesigns the interface with light and dark themes; and grants the pod the
+`postdrop` group so the sidecar can read the queue. Deferrals logged by
+Postfix's `error` transport, which it uses while SES is unreachable, are now
+counted as deferred attempts.
+
+### Releasing without a deployment gap
+
+Fleet reconciles as soon as `main` changes, but the image build takes a couple
+of minutes. Build the image from a release branch first so the pod never waits
+for a tag that does not exist yet:
+
+```sh
+git switch -c release/X.Y.Z
+git add -A && git commit -m "feat: release X.Y.Z"
+git push -u origin release/X.Y.Z
+gh workflow run admin-image.yml --ref release/X.Y.Z
+sleep 10
+gh run watch --exit-status "$(gh run list --workflow admin-image.yml \
+  --branch release/X.Y.Z --limit 1 --json databaseId --jq '.[0].databaseId')"
+git switch main && git merge --ff-only release/X.Y.Z && git push origin main
+```
+
+## Zabbix monitoring
+
+The admin sidecar serves Prometheus-format metrics on TCP/9154 through the
+`smtp-relay-metrics` Service. Two templates in
+[`smtp-relay-zabbix-7.0.yaml`](admin/cmd/smtp-admin/zabbix/smtp-relay-zabbix-7.0.yaml)
+use them. The file imports into Zabbix 7.0 LTS and 8.0 LTS, and is also
+available from the **Monitoring** page.
+
+| Template | Purpose |
+| --- | --- |
+| `SMTP relay Kubernetes discovery by HTTP` | Finds the metrics Service through the Kubernetes API and creates the relay host |
+| `SMTP relay by HTTP` | Items, triggers, graphs, and dashboard; linked to the discovered host automatically |
+
+1. In Zabbix, open **Data collection → Templates → Import** and import the file.
+2. Open the existing host that carries the `Kubernetes cluster state by HTTP`
+   or `Kubernetes nodes by HTTP` template and also link
+   `SMTP relay Kubernetes discovery by HTTP`. It reuses that host's
+   `{$KUBE.API.URL}` and `{$KUBE.API.TOKEN}` macros, and the list permission on
+   Services that the Zabbix Helm chart already grants.
+3. Within about five minutes a host named `SMTP relay: smtp/smtp-relay` appears.
+   Select **Execute now** on the discovery rule to avoid the wait.
+
+Discovered hosts inherit the proxy of the Kubernetes host. A Zabbix proxy in
+the cluster can reach the ClusterIP Service directly. If Zabbix polls from
+outside the cluster, set `monitoring.service.type: LoadBalancer` with the same
+MetalLB annotations as `adminService`; discovery then uses that address.
+
+| Problem | Severity | Default condition |
+| --- | --- | --- |
+| Postfix is not accepting connections | Disaster | Three failed SMTP greetings |
+| Mail is queued and not being delivered | High | Mail waiting 15 minutes and no SES handoff for 15 minutes |
+| Queue depth is critical / Messages are queueing up | High / Warning | More than 100 for 5 minutes / 25 for 10 minutes |
+| Oldest queued message is far too old / Messages are waiting too long | High / Warning | Over 1 hour / 15 minutes |
+| Metrics are unavailable | High | No data for 5 minutes |
+| Queue volume is almost full / running out of space | High / Warning | Under 5% / 15% free |
+| Collector is failing | Average | One metric source unreadable for 10 minutes |
+| HTTPS certificate has expired / expires soon | Average / Warning | Expired / under 14 days |
+| Messages are bouncing | Warning | More than 5 in an hour |
+| Upstream authentication failure | Warning | Any in an hour |
+| Other issue categories | Warning | More than 10 in an hour (50 for untrusted clients) |
+
+Held messages never raise queue alerts. Related problems depend on each other,
+so one outage does not produce a page of alerts. Every threshold is a
+`{$SMTP.*}` macro; tune one issue category with a macro context such as
+`{$SMTP.ISSUES.WARN:"DNS resolution failure"}`.
+
+To check the endpoint directly:
+
+```sh
+kubectl -n smtp port-forward service/smtp-relay-metrics 9154:9154
+curl -s http://127.0.0.1:9154/metrics
+```
 
 ## Operations
 
@@ -301,7 +380,8 @@ It excludes free-tier allowances, credits, attachment-data charges, and data
 transfer, so it is not a replacement for the AWS bill. Delivered volume is
 compared with the immediately preceding 24 hours; estimated cost is compared
 with the same calendar point in the previous month. Certificate lifecycle details
-and controls live on the dedicated Certificate page.
+and controls live on the dedicated Certificate page. The health banner applies
+the same default thresholds as the Zabbix template.
 
 SMTP and certificate application settings are managed in the web interface;
 only deployment plumbing such as images, ports, storage, and the MetalLB VIP

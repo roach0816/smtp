@@ -1,0 +1,40 @@
+{{- if .Values.monitoring.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: smtp-relay-metrics
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "smtp-relay.labels" . | nindent 4 }}
+    # The Zabbix discovery template selects Services by this component label
+    # together with app.kubernetes.io/name.
+    app.kubernetes.io/component: metrics
+    {{- with .Values.monitoring.service.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: {{ .Values.monitoring.service.port | quote }}
+    prometheus.io/path: /metrics
+    {{- with .Values.monitoring.service.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  type: {{ .Values.monitoring.service.type }}
+  {{- if eq .Values.monitoring.service.type "LoadBalancer" }}
+  # Matches the other Services so MetalLB can share their address.
+  externalTrafficPolicy: Local
+  loadBalancerSourceRanges:
+    {{- toYaml .Values.monitoring.service.loadBalancerSourceRanges | nindent 4 }}
+  {{- end }}
+  # Metrics must stay reachable while Postfix is failing its readiness probe;
+  # that is precisely when monitoring matters most.
+  publishNotReadyAddresses: true
+  ports:
+    - name: metrics
+      port: {{ .Values.monitoring.service.port }}
+      targetPort: metrics
+      protocol: TCP
+  selector:
+    {{- include "smtp-relay.selectorLabels" . | nindent 4 }}
+{{- end }}

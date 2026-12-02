@@ -3,25 +3,26 @@
 <section>
   <div class="title-row dashboard-title">
     <div>
-      <p class="eyebrow">Postfix relay</p>
       <h1>Dashboard</h1>
-      <p class="lede">A clear view of current queue pressure and the last 24 hours of relay activity.</p>
+      <p class="lede">Current queue pressure and the last 24 hours of relay activity.</p>
     </div>
     <div class="page-actions">
-      <a class="button" href="/queue">Refresh statistics</a>
+      <a class="button" href="/queue">{{template "icon" "refresh"}}Refresh</a>
       <form method="post" action="/queue/flush">
         <input type="hidden" name="csrf" value="{{.CSRF}}">
-        <button type="submit">Flush queue</button>
+        <button type="submit">{{template "icon" "send"}}Flush queue</button>
       </form>
     </div>
   </div>
   {{template "alerts" .}}
-  {{if .QueueError}}<div class="alert warning" role="status">{{.QueueError}}</div>{{end}}
-  {{if .StatsError}}<div class="alert warning" role="status">Mail statistics are unavailable: {{.StatsError}}</div>{{end}}
-  {{if .EndpointError}}<div class="alert warning" role="status">SMTP endpoint information is unavailable: {{.EndpointError}}</div>{{end}}
+  {{if .QueueError}}<div class="alert warning" role="status">{{template "icon" "alert"}}<span>{{.QueueError}}</span></div>{{end}}
+  {{if .StatsError}}<div class="alert warning" role="status">{{template "icon" "alert"}}<span>Mail statistics are unavailable: {{.StatsError}}</span></div>{{end}}
+  {{if .EndpointError}}<div class="alert warning" role="status">{{template "icon" "alert"}}<span>SMTP endpoint information is unavailable: {{.EndpointError}}</span></div>{{end}}
+
+  {{template "health" .}}
 
   <div class="overview-stats" aria-label="Relay overview">
-    <article class="metric-card featured"><span>Delivered (24h)</span><strong>{{.MailStats.Delivered24h}}</strong><small>Successfully handed to SES</small><div class="metric-comparison {{.MailStats.DeliveredComparison.Class}}"><span class="metric-change">{{.MailStats.DeliveredComparison.Change}}</span><span>{{.MailStats.DeliveredComparison.Context}}</span></div></article>
+    <article class="metric-card"><span>Delivered (24h)</span><strong>{{.MailStats.Delivered24h}}</strong><small>Successfully handed to SES</small><div class="metric-comparison {{.MailStats.DeliveredComparison.Class}}"><span class="metric-change">{{.MailStats.DeliveredComparison.Change}}</span><span>{{.MailStats.DeliveredComparison.Context}}</span></div></article>
     <article class="metric-card"><span>Queued now</span><strong>{{.QueueCount}}</strong><small>{{formatBytes .QueueBytes}} waiting</small></article>
     <article class="metric-card"><span>Deferred now</span><strong>{{.Deferred}}</strong><small>Messages awaiting another attempt</small></article>
     <article class="metric-card"><span>p95 SES handoff</span><strong>{{.MailStats.P95DeliveryDelay}}</strong><small>Successful recipient deliveries</small></article>
@@ -29,16 +30,21 @@
   </div>
 
   <div class="dashboard-main-grid">
-    <article class="activity-chart-card">
+    <article class="card">
       <div class="card-heading">
-        <div><p class="eyebrow">Rolling activity</p><h2>Last 24 hours</h2></div>
+        <div><h2>Last 24 hours</h2><p>Messages and issues by hour</p></div>
         <div class="chart-legend" aria-label="Chart legend"><span class="delivered">Delivered</span><span class="issues">Issues</span></div>
       </div>
       <div class="activity-chart-wrap">
         <svg class="activity-chart" viewBox="0 0 720 205" role="img" aria-labelledby="activity-chart-title activity-chart-desc">
           <title id="activity-chart-title">Hourly relay activity for the last 24 hours</title>
           <desc id="activity-chart-desc">Delivered messages and delivery issue events grouped by hour.</desc>
-          <line x1="18" y1="170" x2="706" y2="170" class="chart-axis"></line>
+          <line x1="32" y1="30" x2="710" y2="30" class="chart-grid"></line>
+          <text x="26" y="34" class="chart-label y">{{.ActivityChart.Maximum}}</text>
+          {{if .ActivityChart.Middle}}<line x1="32" y1="100" x2="710" y2="100" class="chart-grid"></line>
+          <text x="26" y="104" class="chart-label y">{{.ActivityChart.Middle}}</text>{{end}}
+          <line x1="32" y1="170" x2="710" y2="170" class="chart-axis"></line>
+          <text x="26" y="174" class="chart-label y">0</text>
           {{range .ActivityChart.Buckets}}
           <g>
             <rect x="{{.X}}" y="{{.DeliveredY}}" width="8" height="{{.DeliveredH}}" rx="2" class="chart-delivered"><title>{{.Summary}}</title></rect>
@@ -52,11 +58,10 @@
       <div class="chart-footer"><span>Issues combine deferred attempts, bounces, and rejected submissions.</span><span>Updated {{.MailStats.UpdatedAt}}</span></div>
     </article>
 
-    <article class="relay-health-card">
+    <article class="card relay-health-card">
       <div>
-        <p class="eyebrow">Relay health</p>
         <h2>Recent outcomes</h2>
-        <p class="muted">Privacy-safe summaries derived locally from the Postfix delivery log.</p>
+        <p class="muted">Summarized locally from the Postfix delivery log.</p>
       </div>
       <dl class="relay-health-details">
         <div><dt>Last successful relay</dt><dd>{{.MailStats.LastSuccessfulRelay}}</dd></div>
@@ -77,9 +82,8 @@
   </div>
 
   {{if .SMTPAddress}}
-  <article class="endpoint-card">
+  <article class="card endpoint-card">
     <div>
-      <p class="eyebrow">Internal DNS</p>
       <h2>SMTP endpoint</h2>
       <p class="muted">Point the internal A record at the live MetalLB address shown here.</p>
     </div>
@@ -92,25 +96,25 @@
   {{end}}
 
   <div class="queue-section-heading">
-    <div><p class="eyebrow">Queue information</p><h2>Messages waiting for delivery</h2></div>
+    <div><h2>Queue information</h2><p class="muted">Messages waiting for delivery</p></div>
     <div class="queue-summary"><span>{{.QueueCount}} messages</span><span>{{formatBytes .QueueBytes}}</span><span>{{.Deferred}} deferred</span></div>
   </div>
   {{if .Queue}}
   <div class="table-wrap">
     <table>
       <thead>
-        <tr><th>ID / state</th><th>Sender → recipients</th><th>Age</th><th>Size</th><th>Actions</th></tr>
+        <tr><th>Message</th><th>Sender and recipients</th><th>Age</th><th>Size</th><th>Actions</th></tr>
       </thead>
       <tbody>
       {{range .Queue}}
         <tr>
-          <td><code>{{.QueueID}}</code><br><span class="badge">{{.QueueName}}</span></td>
+          <td><code>{{.QueueID}}</code><br><span class="badge {{.QueueName}}">{{.QueueName}}</span></td>
           <td>
             <strong>{{if .Sender}}{{.Sender}}{{else}}&lt;empty sender&gt;{{end}}</strong>
             <div class="recipient">{{recipientList .Recipients}}</div>
             {{with delayReason .Recipients}}<div class="delay">{{.}}</div>{{end}}
           </td>
-          <td class="nowrap">{{formatTime .ArrivalTime}}</td>
+          <td class="nowrap"><span title="{{formatTime .ArrivalTime}}">{{formatAge .ArrivalTime}}</span></td>
           <td class="nowrap">{{formatBytes .MessageSize}}</td>
           <td>
             <form method="post" action="/queue/action" class="queue-actions">
@@ -132,6 +136,7 @@
   </div>
   {{else if not .QueueError}}
   <div class="empty-state">
+    {{template "icon" "check"}}
     <h2>The queue is empty</h2>
     <p>Postfix has no messages waiting for delivery.</p>
   </div>

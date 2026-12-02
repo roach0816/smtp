@@ -502,9 +502,10 @@ func TestSummarizeQueue(t *testing.T) {
 
 func TestTemplatesRender(t *testing.T) {
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.13.0-test" },
+		"appVersion":    func() string { return "0.14.0-test" },
 		"formatTime":    func(int64) string { return "now" },
 		"formatBytes":   formatBytes,
+		"formatAge":     func(int64) string { return "20m" },
 		"recipientList": func([]queueRecipient) string { return "recipient@example.com" },
 		"delayReason":   func([]queueRecipient) string { return "" },
 	}
@@ -512,7 +513,7 @@ func TestTemplatesRender(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"setup", "login", "config", "certificate", "queue", "restarting", "error"} {
+	for _, name := range []string{"setup", "login", "config", "certificate", "queue", "monitoring", "restarting", "error"} {
 		var output bytes.Buffer
 		if err := templates.ExecuteTemplate(&output, name, pageData{Title: name, Config: defaultConfig()}); err != nil {
 			t.Fatalf("render %s: %v", name, err)
@@ -531,9 +532,10 @@ func TestTemplatesRender(t *testing.T) {
 
 func TestDashboardConfigurationAndCertificatePresentation(t *testing.T) {
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.13.0-test" },
+		"appVersion":    func() string { return "0.14.0-test" },
 		"formatTime":    func(int64) string { return "now" },
 		"formatBytes":   formatBytes,
+		"formatAge":     func(int64) string { return "20m" },
 		"recipientList": func([]queueRecipient) string { return "recipient@example.com" },
 		"delayReason":   func([]queueRecipient) string { return "" },
 	}
@@ -563,7 +565,7 @@ func TestDashboardConfigurationAndCertificatePresentation(t *testing.T) {
 	if !strings.Contains(dashboard, "Previous 24h: 10") || !strings.Contains(dashboard, "Same point in June: $0.0052") || !strings.Contains(dashboard, "trend-down") {
 		t.Fatal("dashboard omitted period comparisons")
 	}
-	if strings.Contains(dashboard, "no telemetry or external assets") || !strings.Contains(dashboard, "SMTP Relay 0.13.0-test</footer>") {
+	if strings.Contains(dashboard, "no telemetry or external assets") || !strings.Contains(dashboard, "SMTP Relay 0.14.0-test</footer>") {
 		t.Fatal("footer was not simplified")
 	}
 
@@ -931,9 +933,10 @@ func TestWriteUIPreview(t *testing.T) {
 		t.Skip("SMTP_ADMIN_PREVIEW_DIR is not set")
 	}
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.13.0-preview" },
+		"appVersion":    func() string { return "0.14.0-preview" },
 		"formatTime":    func(int64) string { return "2026-07-21 09:45 EDT" },
 		"formatBytes":   formatBytes,
+		"formatAge":     func(int64) string { return "20m" },
 		"recipientList": func(recipients []queueRecipient) string { return recipients[0].Address },
 		"delayReason":   func(recipients []queueRecipient) string { return recipients[0].DelayReason },
 	}
@@ -970,6 +973,10 @@ func TestWriteUIPreview(t *testing.T) {
 			HasReadyIssuer:      true,
 			CertificateProgress: previewProgress,
 		}},
+		"monitoring.html": {name: "monitoring", data: pageData{Title: "Monitoring", CSRF: "preview", Authenticated: true,
+			Health: buildRelayHealth(healthySnapshot(time.Now())), MetricsURL: "http://smtp-relay-metrics.smtp.svc:9154/metrics",
+			Metrics: formatMetrics(healthySnapshot(time.Now())), UpdatedAt: "2026-07-21 09:45:00 EDT",
+		}},
 		"queue.html": {name: "queue", data: pageData{
 			Title: "Dashboard", CSRF: "preview", Authenticated: true, QueueCount: 2, QueueBytes: 14336, Deferred: 1, Held: 0, OldestQueued: "20m 0s",
 			MailStats: mailStatisticsView{Accepted24h: 31, Delivered1h: 6, Delivered24h: 27, DeliveredComparison: metricComparisonView{Change: "↑ 17.4%", Context: "Previous 24h: 23", Class: "trend-up"}, Bounced24h: 1, Rejected24h: 2, DeferredAttempts24h: 3, P95DeliveryDelay: "1.8 s", DeliveredMonth: 743, SESRecipientsMonth: 816, SESMonthLabel: "July", EstimatedSESCostMonth: "$0.0816", SESCostComparison: metricComparisonView{Change: "↓ 8.1%", Context: "Same point in June: $0.0888", Class: "trend-down"}, LastSuccessfulRelay: "2026-07-21 09:44:12 EDT", LatestIssueCategory: "Upstream connection failure", LatestIssueTime: "2026-07-21 08:52:03 EDT", UpdatedAt: "2026-07-21 09:45:00 EDT"},
@@ -981,6 +988,7 @@ func TestWriteUIPreview(t *testing.T) {
 				{Start: time.Date(2026, 7, 20, 18, 0, 0, 0, time.Local), Delivered: 9}, {Start: time.Date(2026, 7, 20, 19, 0, 0, 0, time.Local), Delivered: 3, Issues: 1},
 				{Start: time.Date(2026, 7, 20, 20, 0, 0, 0, time.Local), Delivered: 2}, {Start: time.Date(2026, 7, 20, 21, 0, 0, 0, time.Local), Delivered: 1},
 			}),
+			Health:       buildRelayHealth(healthySnapshot(time.Now())),
 			SMTPHostname: "smtp.roach3s.com", SMTPAddress: "10.10.0.33", SMTPPort: 25,
 			Queue: []queueMessage{
 				{QueueName: "active", QueueID: "A31F42C900", ArrivalTime: time.Now().Unix(), MessageSize: 4096, Sender: "alerts@roach3s.com", Recipients: []queueRecipient{{Address: "admin@example.com"}}},

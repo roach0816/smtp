@@ -1,0 +1,49 @@
+{{define "monitoring"}}
+{{template "head" .}}
+<section>
+  <div class="title-row">
+    <div>
+      <h1>Monitoring</h1>
+      <p class="lede">The same checks and default thresholds that Zabbix uses to alert on this relay.</p>
+    </div>
+    <div class="page-actions">
+      <a class="button" href="/monitoring">{{template "icon" "refresh"}}Refresh</a>
+      <a class="button primary" href="/monitoring/zabbix-template.yaml" download>{{template "icon" "download"}}Zabbix template</a>
+    </div>
+  </div>
+  {{template "alerts" .}}
+  {{template "health" .}}
+
+  <article class="card">
+    <div class="card-heading"><div><h2>Relay checks</h2><p>Updated {{.UpdatedAt}}</p></div></div>
+    <ul class="check-list">
+      {{range .Health.Checks}}
+      <li><span class="status-pill {{.Class}}">{{.State}}</span><strong>{{.Name}}</strong><span>{{.Value}}</span><span>{{.Detail}}</span></li>
+      {{end}}
+    </ul>
+  </article>
+
+  <div class="monitoring-grid">
+    <article class="card">
+      <h2>Connect Zabbix</h2>
+      <ol class="step-list">
+        <li>Download the template and import it in Zabbix 7.0 or later under <strong>Data collection → Templates → Import</strong>.</li>
+        <li>Link <strong>SMTP relay Kubernetes discovery by HTTP</strong> to the host that already carries your Kubernetes templates.</li>
+        <li>Zabbix finds the metrics Service, creates an <strong>SMTP relay</strong> host, and starts alerting.</li>
+      </ol>
+      <p class="muted">Tune thresholds with the <code>{$SMTP.*}</code> macros on the discovered host.</p>
+    </article>
+    <article class="card">
+      <h2>Metrics endpoint</h2>
+      <code class="endpoint-value">{{if .MetricsURL}}{{.MetricsURL}}{{else}}Not configured{{end}}</code>
+      <p class="muted">Available inside the cluster, in Prometheus text format. It contains totals only: no addresses, domains, queue identifiers, or log text.</p>
+    </article>
+  </div>
+
+  <details class="advanced-card">
+    <summary>Current metrics</summary>
+    <pre class="metrics-output" tabindex="0">{{.Metrics}}</pre>
+  </details>
+</section>
+{{template "foot" .}}
+{{end}}

@@ -65,7 +65,7 @@ var (
 	queueIDPattern         = regexp.MustCompile(`^[A-Za-z0-9]{5,64}$`)
 	resourcePattern        = regexp.MustCompile(`^[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?$`)
 	queueManagerLogPattern = regexp.MustCompile(`(?i)\bpostfix/qmgr\[[0-9]+\]:\s+([a-z0-9]{5,64}):.*\bfrom=<([^>]*)>`)
-	deliveryLogPattern     = regexp.MustCompile(`(?i)\bpostfix/(?:smtp|lmtp)\[[0-9]+\]:\s+([a-z0-9]{5,64}):.*\bstatus=(sent|deferred|bounced)\b`)
+	deliveryLogPattern     = regexp.MustCompile(`(?i)\bpostfix/(?:smtp|lmtp|error)\[[0-9]+\]:\s+([a-z0-9]{5,64}):.*\bstatus=(sent|deferred|bounced)\b`)
 	deliveryDelayPattern   = regexp.MustCompile(`(?i)\bdelay=([0-9]+(?:\.[0-9]+)?)`)
 	rejectedLogPattern     = regexp.MustCompile(`(?i)\bpostfix/(?:smtpd|postscreen)\[[0-9]+\]:.*\bNOQUEUE:\s+reject:`)
 )
@@ -84,6 +84,8 @@ type app struct {
 	setupCSRF     string
 	sessions      *sessionStore
 	loginAttempts *attemptStore
+	monitor       *relayMonitor
+	metricsURL    string
 }
 
 type smtpConfig struct {
@@ -142,6 +144,10 @@ type pageData struct {
 	AdminPort           string
 	ShowSecrets         bool
 	Authenticated       bool
+	Health              relayHealthView
+	MetricsURL          string
+	Metrics             string
+	UpdatedAt           string
 }
 
 type certificateProgressView struct {
@@ -270,6 +276,7 @@ type mailActivityBucket struct {
 type activityChartView struct {
 	Buckets []activityChartBucketView
 	Maximum int
+	Middle  int
 	Empty   bool
 }
 
@@ -292,33 +299,7 @@ func main() {
 		logger.Fatalf("initialize Kubernetes client: %v", err)
 	}
 
-	funcs := template.FuncMap{
-		"appVersion": func() string { return version },
-		"formatTime": func(epoch int64) string {
-			if epoch == 0 {
-				return "Unknown"
-			}
-			return time.Unix(epoch, 0).Local().Format("2006-01-02 15:04:05 MST")
-		},
-		"formatBytes": formatBytes,
-		"recipientList": func(recipients []queueRecipient) string {
-			values := make([]string, 0, len(recipients))
-			for _, recipient := range recipients {
-				values = append(values, recipient.Address)
-			}
-			return strings.Join(values, ", ")
-		},
-		"delayReason": func(recipients []queueRecipient) string {
-			for _, recipient := range recipients {
-				if recipient.DelayReason != "" {
-					return recipient.DelayReason
-				}
-			}
-			return ""
-		},
-	}
-
-	templates, err := template.New("pages").Funcs(funcs).ParseFS(webFiles, "web/templates/*.html")
+	templates, err := template.New("pages").Funcs(templateFuncs()).ParseFS(webFiles, "web/templates/*.html")
 	if err != nil {
 		logger.Fatalf("parse templates: %v", err)
 	}
@@ -362,6 +343,8 @@ func main() {
 	mux.HandleFunc("POST /queue/action", a.requireAuth(a.queueAction))
 	mux.HandleFunc("POST /certificate/renew", a.requireAuth(a.certificateRenew))
 	mux.HandleFunc("POST /certificate/remove", a.requireAuth(a.certificateRemove))
+	mux.HandleFunc("GET /monitoring", a.requireAuth(a.monitoringGet))
+	mux.HandleFunc("GET /monitoring/zabbix-template.yaml", a.requireAuth(a.zabbixTemplate))
 	mux.HandleFunc("GET /certificate", a.requireAuth(a.certificateGet))
 	mux.HandleFunc("POST /certificate", a.requireAuth(a.certificatePost))
 
@@ -384,14 +367,17 @@ func main() {
 	// Kubernetes updates projected Secret volumes atomically. Loading the
 	// keypair on each new TLS connection makes certificates created or renewed
 	// from the web interface visible without changing deployment values.
-	tlsConfig.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	servedCertificate := func() (*tls.Certificate, error) {
 		certificate, loadErr := tls.LoadX509KeyPair(certificateFile, privateKeyFile)
 		if loadErr == nil {
 			return &certificate, nil
 		}
 		return &fallbackCertificate, nil
 	}
+	tlsConfig.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return servedCertificate() }
 	server.TLSConfig = tlsConfig
+	a.monitor = newRelayMonitor(mailLogPath, envOr("SMTP_PROBE_ADDRESS", "127.0.0.1:587"), servedCertificate)
+	a.metricsURL = os.Getenv("METRICS_URL")
 
 	go func() {
 		logger.Printf("listening with HTTPS on %s", server.Addr)
@@ -419,6 +405,27 @@ func main() {
 		}()
 	}
 
+	// Metrics use their own cluster-internal listener so a scraper never needs
+	// an administrator session and the admin routes are never exposed here.
+	var metricsServer *http.Server
+	if metricsAddress := os.Getenv("METRICS_LISTEN_ADDRESS"); metricsAddress != "" {
+		metricsServer = &http.Server{
+			Addr:              metricsAddress,
+			Handler:           metricsHandler(a.monitor),
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       10 * time.Second,
+			WriteTimeout:      30 * time.Second,
+			IdleTimeout:       60 * time.Second,
+			MaxHeaderBytes:    8 << 10,
+		}
+		go func() {
+			logger.Printf("serving metrics on %s", metricsServer.Addr)
+			if err := metricsServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Fatalf("serve metrics: %v", err)
+			}
+		}()
+	}
+
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
@@ -427,6 +434,38 @@ func main() {
 	_ = server.Shutdown(ctx)
 	if redirectServer != nil {
 		_ = redirectServer.Shutdown(ctx)
+	}
+	if metricsServer != nil {
+		_ = metricsServer.Shutdown(ctx)
+	}
+}
+
+func templateFuncs() template.FuncMap {
+	return template.FuncMap{
+		"appVersion": func() string { return version },
+		"formatTime": func(epoch int64) string {
+			if epoch == 0 {
+				return "Unknown"
+			}
+			return time.Unix(epoch, 0).Local().Format("2006-01-02 15:04:05 MST")
+		},
+		"formatAge":   func(epoch int64) string { return formatMessageAge(time.Now(), epoch) },
+		"formatBytes": formatBytes,
+		"recipientList": func(recipients []queueRecipient) string {
+			values := make([]string, 0, len(recipients))
+			for _, recipient := range recipients {
+				values = append(values, recipient.Address)
+			}
+			return strings.Join(values, ", ")
+		},
+		"delayReason": func(recipients []queueRecipient) string {
+			for _, recipient := range recipients {
+				if recipient.DelayReason != "" {
+					return recipient.DelayReason
+				}
+			}
+			return ""
+		},
 	}
 }
 
@@ -696,6 +735,7 @@ func (a *app) queueGet(w http.ResponseWriter, r *http.Request) {
 		CSRF:          session.CSRF,
 		Authenticated: true,
 		Notice:        r.URL.Query().Get("notice"),
+		Error:         r.URL.Query().Get("error"),
 		Queue:         messages,
 		QueueCount:    len(messages),
 		QueueBytes:    queueStats.Bytes,
@@ -706,6 +746,7 @@ func (a *app) queueGet(w http.ResponseWriter, r *http.Request) {
 		ActivityChart: buildActivityChartView(statistics.HourlyActivity),
 		SMTPAddress:   smtpAddress,
 		SMTPPort:      smtpPort,
+		Health:        buildRelayHealth(a.monitor.snapshot(r.Context())),
 	}
 	if err != nil {
 		data.QueueError = err.Error()
@@ -737,7 +778,7 @@ func (a *app) queueFlush(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if output, err := runPostfixCommand(r.Context(), "postqueue", "-f"); err != nil {
-		http.Error(w, "flush failed: "+commandError(err, output), http.StatusInternalServerError)
+		redirectError(w, r, "/queue", "The queue could not be flushed: "+commandError(err, output))
 		return
 	}
 	redirectNotice(w, r, "/queue", "Queue flush requested.")
@@ -765,7 +806,7 @@ func (a *app) queueAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if output, err := runPostfixCommand(r.Context(), "postsuper", flag, id); err != nil {
-		http.Error(w, action+" failed: "+commandError(err, output), http.StatusInternalServerError)
+		redirectError(w, r, "/queue", "The "+action+" action failed for "+id+": "+commandError(err, output))
 		return
 	}
 	redirectNotice(w, r, "/queue", strings.ToUpper(action[:1])+action[1:]+" completed for "+id+".")
@@ -1789,6 +1830,10 @@ func buildActivityChartView(activity []mailActivityBucket) activityChartView {
 	} else {
 		view.Empty = false
 	}
+	// The midpoint gridline is labelled only when it is a whole number.
+	if view.Maximum%2 == 0 {
+		view.Middle = view.Maximum / 2
+	}
 	const baseline, chartHeight = 170, 140
 	barHeight := func(value int) int {
 		if value == 0 {
@@ -1804,8 +1849,8 @@ func buildActivityChartView(activity []mailActivityBucket) activityChartView {
 		deliveredHeight := barHeight(bucket.Delivered)
 		issuesHeight := barHeight(bucket.Issues)
 		view.Buckets = append(view.Buckets, activityChartBucketView{
-			X:          18 + index*28,
-			IssuesX:    28 + index*28,
+			X:          36 + index*28,
+			IssuesX:    46 + index*28,
 			DeliveredY: baseline - deliveredHeight,
 			DeliveredH: deliveredHeight,
 			IssuesY:    baseline - issuesHeight,
@@ -1820,6 +1865,23 @@ func buildActivityChartView(activity []mailActivityBucket) activityChartView {
 
 func formatDashboardTime(value time.Time) string {
 	return value.Local().Format("2006-01-02 15:04:05 MST")
+}
+
+func formatMessageAge(now time.Time, epoch int64) string {
+	if epoch == 0 {
+		return "Unknown"
+	}
+	age := now.Sub(time.Unix(epoch, 0))
+	switch {
+	case age < time.Minute:
+		return "Just now"
+	case age < time.Hour:
+		return fmt.Sprintf("%dm", int(age/time.Minute))
+	case age < 24*time.Hour:
+		return fmt.Sprintf("%dh %dm", int(age/time.Hour), int(age%time.Hour/time.Minute))
+	default:
+		return fmt.Sprintf("%dd %dh", int(age/(24*time.Hour)), int(age%(24*time.Hour)/time.Hour))
+	}
 }
 
 func formatCompactDuration(value time.Duration) string {
@@ -1901,6 +1963,10 @@ func validSetupCSRF(r *http.Request, expected string) bool {
 
 func redirectNotice(w http.ResponseWriter, r *http.Request, path, notice string) {
 	http.Redirect(w, r, path+"?notice="+url.QueryEscape(notice), http.StatusSeeOther)
+}
+
+func redirectError(w http.ResponseWriter, r *http.Request, path, message string) {
+	http.Redirect(w, r, path+"?error="+url.QueryEscape(message), http.StatusSeeOther)
 }
 
 func remoteHost(r *http.Request) string {

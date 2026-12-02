@@ -1,11 +1,11 @@
 {{define "restarting"}}
 {{template "head" .}}
-<section class="login-card center">
-  <div class="status-dot"></div>
+<section class="login-card center" data-restart-watch>
+  <div class="spinner" aria-hidden="true"></div>
   <h1>{{.Title}}</h1>
   <p>{{.Notice}}</p>
-  <p class="muted">Wait about 15 seconds, then refresh this page and sign in.</p>
-  <a class="button primary" href="/login">Return to sign in</a>
+  <p class="muted">The relay usually returns within 15 seconds. This page opens the sign-in screen when it is ready.</p>
+  <a class="button" href="/login">Go to sign in</a>
 </section>
 {{template "foot" .}}
 {{end}}

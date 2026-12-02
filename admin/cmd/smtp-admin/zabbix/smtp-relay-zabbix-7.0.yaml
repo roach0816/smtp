@@ -1,0 +1,869 @@
+zabbix_export:
+  version: '7.0'
+  template_groups:
+  - uuid: a571c0d144b14fd4a87a9d9b2aa9fcd6
+    name: Templates/Applications
+  host_groups:
+  - uuid: a571c0d144b14fd4a87a9d9b2aa9fcd6
+    name: Applications
+  templates:
+  - uuid: f7d2e272aae34b2185fe83179dae297c
+    template: SMTP relay by HTTP
+    name: SMTP relay by HTTP
+    description: 'Monitors the Postfix-to-SES relay through the smtp-relay-metrics Service: queue depth, message age, stalled delivery, bounces, issue categories, queue volume, and certificate expiry.'
+    groups:
+    - name: Templates/Applications
+    items:
+    - uuid: '038ee38efdda45999c512efe613cc475'
+      name: 'SMTP relay: Get metrics'
+      type: HTTP_AGENT
+      key: smtp.metrics.get
+      history: '0'
+      value_type: TEXT
+      trends: '0'
+      timeout: '20s'
+      url: '{$SMTP.METRICS.URL}'
+      description: Single scrape that feeds every other item.
+      tags:
+      - tag: component
+        value: raw
+    - uuid: e0bc1161b817443f9bde9f66923137ad
+      name: SMTP service status
+      type: DEPENDENT
+      key: smtp.up
+      delay: '0'
+      description: '1 when Postfix answers with a ready SMTP greeting.'
+      preprocessing:
+      - type: PROMETHEUS_PATTERN
+        parameters:
+        - smtp_relay_smtp_up
+        - value
+        - ''
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: smtp.metrics.get
+      tags:
+      - tag: component
+        value: service
+      triggers:
+      - uuid: '53503842abb24a189dab3d52fae70b8f'
+        expression: nodata(/SMTP relay by HTTP/smtp.up,{$SMTP.NODATA.TIME})=1
+        name: 'SMTP relay: Metrics are unavailable'
+        priority: HIGH
+        description: No metrics have been received. Check the smtp-relay pod, the smtp-relay-metrics Service, and the Zabbix proxy.
+        tags:
+        - tag: scope
+          value: availability
+      - uuid: '655be23158914467be468bc4df394d00'
+        expression: max(/SMTP relay by HTTP/smtp.up,#3)=0
+        name: 'SMTP relay: Postfix is not accepting connections'
+        priority: DISASTER
+        description: Postfix did not return a ready greeting for three consecutive checks. Clients cannot submit mail.
+        dependencies:
+        - name: 'SMTP relay: Metrics are unavailable'
+          expression: nodata(/SMTP relay by HTTP/smtp.up,{$SMTP.NODATA.TIME})=1
+        tags:
+        - tag: scope
+          value: availability
+    - uuid: '6cf8b672cd3f4a4191db0ed2a1971367'
+      name: SMTP relay version
+      type: DEPENDENT
+      key: smtp.version
+      delay: '0'
+      value_type: CHAR
+      trends: '0'
+      preprocessing:
+      - type: PROMETHEUS_PATTERN
+        parameters:
+        - smtp_relay_build_info
+        - label
+        - version
+        error_handler: DISCARD_VALUE
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - '1d'
+      master_item:
+        key: smtp.metrics.get
+      tags:
+      - tag: component
+        value: service
+      triggers:
+      - uuid: '71f83f57a5a747be990bfe85de137529'
+        expression: last(/SMTP relay by HTTP/smtp.version,#1)<>last(/SMTP relay by HTTP/smtp.version,#2) and length(last(/SMTP relay by HTTP/smtp.version))>0
+        name: 'SMTP relay: Version has changed'
+        opdata: 'Version: {ITEM.LASTVALUE1}'
+        priority: INFO
+        description: A new SMTP relay release was deployed.
+        manual_close: 'YES'
+        tags:
+        - tag: scope
+          value: notice
+    - uuid: '8ecfe1cf931942dc9d8c804b8495782d'
+      name: 'Queue: Messages awaiting delivery'
+      type: DEPENDENT
+      key: smtp.queue.waiting
+      delay: '0'
+      units: '!messages'
+      description: Active, deferred, incoming, and maildrop messages. Held messages are excluded.
+      preprocessing:
+      - type: PROMETHEUS_PATTERN
+        parameters:
+        - smtp_relay_queue_waiting_messages
+        - value
+        - ''
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: smtp.metrics.get
+      tags:
+      - tag: component
+        value: queue
+      triggers:
+      - uuid: '0df09a5db81047989cc3f732471e5712'
+        expression: min(/SMTP relay by HTTP/smtp.queue.waiting,{$SMTP.STALL.TIME})>0 and last(/SMTP relay by HTTP/smtp.queue.oldest)>{$SMTP.STALL.TIME} and (now()-last(/SMTP relay by HTTP/smtp.delivery.last))>{$SMTP.STALL.TIME}
+        name: 'SMTP relay: Mail is queued and not being delivered'
+        opdata: 'Waiting: {ITEM.LASTVALUE1}, oldest: {ITEM.LASTVALUE2}'
+        priority: HIGH
+        description: Messages have been waiting continuously and nothing was handed to the upstream relay. Check SES credentials, SES account status, DNS, and outbound TCP/587.
+        dependencies:
+        - name: 'SMTP relay: Postfix is not accepting connections'
+          expression: max(/SMTP relay by HTTP/smtp.up,#3)=0
+        - name: 'SMTP relay: Metrics are unavailable'
+          expression: nodata(/SMTP relay by HTTP/smtp.up,{$SMTP.NODATA.TIME})=1
+        tags:
+        - tag: scope
+          value: availability
+      - uuid: ae1fd29f795c49db80342e12b961c09a
+        expression: min(/SMTP relay by HTTP/smtp.queue.waiting,5m)>{$SMTP.QUEUE.DEPTH.CRIT}
+        name: 'SMTP relay: Queue depth is critical'
+        opdata: 'Waiting: {ITEM.LASTVALUE1}'
+        priority: HIGH
+        description: The number of waiting messages is far above normal.
+        dependencies:
+        - name: 'SMTP relay: Mail is queued and not being delivered'
+          expression: min(/SMTP relay by HTTP/smtp.queue.waiting,{$SMTP.STALL.TIME})>0 and last(/SMTP relay by HTTP/smtp.queue.oldest)>{$SMTP.STALL.TIME} and (now()-last(/SMTP relay by HTTP/smtp.delivery.last))>{$SMTP.STALL.TIME}
+        - name: 'SMTP relay: Metrics are unavailable'
+          expression: nodata(/SMTP relay by HTTP/smtp.up,{$SMTP.NODATA.TIME})=1
+        tags:
+        - tag: scope
+          value: performance
+      - uuid: b241cdf200d640cc814ffb3e8de6c10e
+        expression: min(/SMTP relay by HTTP/smtp.queue.waiting,10m)>{$SMTP.QUEUE.DEPTH.WARN}
+        name: 'SMTP relay: Messages are queueing up'
+        opdata: 'Waiting: {ITEM.LASTVALUE1}'
+        priority: WARNING
+        description: More messages are entering the queue than are leaving it.
+        dependencies:
+        - name: 'SMTP relay: Queue depth is critical'
+          expression: min(/SMTP relay by HTTP/smtp.queue.waiting,5m)>{$SMTP.QUEUE.DEPTH.CRIT}
+        tags:
+        - tag: scope
+          value: performance
+    - uuid: '8068b1ba423040309ed2eade41ecd2bb'
+      name: 'Queue: Oldest waiting message age'
+      type: DEPENDENT
+      key: smtp.queue.oldest
+      delay: '0'
+      units: s
+      description: Held messages are excluded.
+      preprocessing:
+      - type: PROMETHEUS_PATTERN
+        parameters:
+        - smtp_relay_queue_oldest_message_age_seconds
+        - value
+        - ''
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: smtp.metrics.get
+      tags:
+      - tag: component
+        value: queue
+      triggers:
+      - uuid: '8a6807c2f28447c0bf3076da237fd0ca'
+        expression: min(/SMTP relay by HTTP/smtp.queue.oldest,5m)>{$SMTP.QUEUE.AGE.CRIT}
+        name: 'SMTP relay: Oldest queued message is far too old'
+        opdata: 'Oldest: {ITEM.LASTVALUE1}'
+        priority: HIGH
+        description: At least one message has been undeliverable well beyond normal retries.
+        dependencies:
+        - name: 'SMTP relay: Mail is queued and not being delivered'
+          expression: min(/SMTP relay by HTTP/smtp.queue.waiting,{$SMTP.STALL.TIME})>0 and last(/SMTP relay by HTTP/smtp.queue.oldest)>{$SMTP.STALL.TIME} and (now()-last(/SMTP relay by HTTP/smtp.delivery.last))>{$SMTP.STALL.TIME}
+        - name: 'SMTP relay: Metrics are unavailable'
+          expression: nodata(/SMTP relay by HTTP/smtp.up,{$SMTP.NODATA.TIME})=1
+        tags:
+        - tag: scope
+          value: performance
+      - uuid: af6ed794bfb0409c9f3d99ade29dbf9d
+        expression: min(/SMTP relay by HTTP/smtp.queue.oldest,5m)>{$SMTP.QUEUE.AGE.WARN}
+        name: 'SMTP relay: Messages are waiting too long'
+        opdata: 'Oldest: {ITEM.LASTVALUE1}'
+        priority: WARNING
+        description: At least one message has not been delivered within the expected time.
+        dependencies:
+        - name: 'SMTP relay: Oldest queued message is far too old'
+          expression: min(/SMTP relay by HTTP/smtp.queue.oldest,5m)>{$SMTP.QUEUE.AGE.CRIT}
+        tags:
+        - tag: scope
+          value: performance
+    - uuid: '69912240bfcf422fa81356efb15e6647'
+      name: 'Queue: Total size'
+      type: DEPENDENT
+      key: smtp.queue.size
+      delay: '0'
+      units: B
+      preprocessing:
+      - type: PROMETHEUS_PATTERN
+        parameters:
+        - smtp_relay_queue_size_bytes
+        - value
+        - ''
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: smtp.metrics.get
+      tags:
+      - tag: component
+        value: queue
+    - uuid: dbe76e9a381c4b05a88c885a638dcd2d
+      name: 'Delivery: Last successful handoff'
+      type: DEPENDENT
+      key: smtp.delivery.last
+      delay: '0'
+      units: unixtime
+      description: Zero when no delivery was observed in the last 24 to 48 hours of logs.
+      preprocessing:
+      - type: PROMETHEUS_PATTERN
+        parameters:
+        - smtp_relay_last_delivery_timestamp_seconds
+        - value
+        - ''
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: smtp.metrics.get
+      tags:
+      - tag: component
+        value: delivery
+    - uuid: f42432ac257e4de690a04f8d67748e6f
+      name: 'Delivery: p95 handoff delay (1h)'
+      type: DEPENDENT
+      key: smtp.delivery.delay.p95
+      delay: '0'
+      value_type: FLOAT
+      units: s
+      preprocessing:
+      - type: PROMETHEUS_PATTERN
+        parameters:
+        - smtp_relay_delivery_delay_p95_seconds
+        - value
+        - ''
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: smtp.metrics.get
+      tags:
+      - tag: component
+        value: delivery
+    - uuid: '8cf8551ee3a34698a08f0e19be9a3d79'
+      name: 'Messages: Accepted (1h)'
+      type: DEPENDENT
+      key: smtp.messages[accepted,1h]
+      delay: '0'
+      units: '!messages'
+      preprocessing:
+      - type: PROMETHEUS_PATTERN
+        parameters:
+        - smtp_relay_messages{outcome="accepted",window="1h"}
+        - value
+        - ''
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: smtp.metrics.get
+      tags:
+      - tag: component
+        value: delivery
+    - uuid: cbb977c98135471aaabc91c75ddc245e
+      name: 'Messages: Delivered (1h)'
+      type: DEPENDENT
+      key: smtp.messages[delivered,1h]
+      delay: '0'
+      units: '!messages'
+      preprocessing:
+      - type: PROMETHEUS_PATTERN
+        parameters:
+        - smtp_relay_messages{outcome="delivered",window="1h"}
+        - value
+        - ''
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: smtp.metrics.get
+      tags:
+      - tag: component
+        value: delivery
+    - uuid: '82a4a890e2cd467891e624db1a928aa6'
+      name: 'Messages: Deferred attempts (1h)'
+      type: DEPENDENT
+      key: smtp.messages[deferred,1h]
+      delay: '0'
+      units: '!messages'
+      preprocessing:
+      - type: PROMETHEUS_PATTERN
+        parameters:
+        - smtp_relay_messages{outcome="deferred",window="1h"}
+        - value
+        - ''
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: smtp.metrics.get
+      tags:
+      - tag: component
+        value: delivery
+    - uuid: '1b4ca3eb261d46059ac0361c3f87ee55'
+      name: 'Messages: Bounced (1h)'
+      type: DEPENDENT
+      key: smtp.messages[bounced,1h]
+      delay: '0'
+      units: '!messages'
+      preprocessing:
+      - type: PROMETHEUS_PATTERN
+        parameters:
+        - smtp_relay_messages{outcome="bounced",window="1h"}
+        - value
+        - ''
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: smtp.metrics.get
+      tags:
+      - tag: component
+        value: delivery
+      triggers:
+      - uuid: '936c637e828044a2a08ff1c0b10f2c57'
+        expression: last(/SMTP relay by HTTP/smtp.messages[bounced,1h])>{$SMTP.BOUNCED.WARN}
+        name: 'SMTP relay: Messages are bouncing'
+        opdata: 'Bounced (1h): {ITEM.LASTVALUE1}'
+        priority: WARNING
+        description: Permanent delivery failures can harm the SES sending reputation.
+        tags:
+        - tag: scope
+          value: notice
+    - uuid: ee83bffc38a346709f34935278946845
+      name: 'Messages: Rejected submissions (1h)'
+      type: DEPENDENT
+      key: smtp.messages[rejected,1h]
+      delay: '0'
+      units: '!messages'
+      preprocessing:
+      - type: PROMETHEUS_PATTERN
+        parameters:
+        - smtp_relay_messages{outcome="rejected",window="1h"}
+        - value
+        - ''
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: smtp.metrics.get
+      tags:
+      - tag: component
+        value: delivery
+    - uuid: e1677d33624940df9a4403f9ec619502
+      name: 'Messages: Delivered (24h)'
+      type: DEPENDENT
+      key: smtp.messages[delivered,24h]
+      delay: '0'
+      units: '!messages'
+      preprocessing:
+      - type: PROMETHEUS_PATTERN
+        parameters:
+        - smtp_relay_messages{outcome="delivered",window="24h"}
+        - value
+        - ''
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: smtp.metrics.get
+      tags:
+      - tag: component
+        value: delivery
+    - uuid: e68b45bcc8f74dd8a4b0651316037da0
+      name: 'Storage: Queue volume size'
+      type: DEPENDENT
+      key: smtp.spool.size
+      delay: '0'
+      units: B
+      preprocessing:
+      - type: PROMETHEUS_PATTERN
+        parameters:
+        - smtp_relay_spool_size_bytes
+        - value
+        - ''
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: smtp.metrics.get
+      tags:
+      - tag: component
+        value: storage
+    - uuid: d31cbba150fd4df7828dc358edfe7534
+      name: 'Storage: Queue volume available'
+      type: DEPENDENT
+      key: smtp.spool.available
+      delay: '0'
+      units: B
+      preprocessing:
+      - type: PROMETHEUS_PATTERN
+        parameters:
+        - smtp_relay_spool_available_bytes
+        - value
+        - ''
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: smtp.metrics.get
+      tags:
+      - tag: component
+        value: storage
+    - uuid: '5282ae09fcb34de991bbe0bf2b3959a5'
+      name: 'Storage: Queue volume available, %'
+      type: CALCULATED
+      key: smtp.spool.pfree
+      value_type: FLOAT
+      units: '%'
+      params: '100*last(//smtp.spool.available)/last(//smtp.spool.size)'
+      tags:
+      - tag: component
+        value: storage
+      triggers:
+      - uuid: '1d41558129474a00876c1889f5780187'
+        expression: max(/SMTP relay by HTTP/smtp.spool.pfree,5m)<{$SMTP.SPOOL.PFREE.CRIT}
+        name: 'SMTP relay: Queue volume is almost full'
+        opdata: 'Available: {ITEM.LASTVALUE1}'
+        priority: HIGH
+        description: Postfix stops accepting mail when its queue volume fills up.
+        tags:
+        - tag: scope
+          value: capacity
+      - uuid: '5791261f570042cbbd2618087a4530ef'
+        expression: max(/SMTP relay by HTTP/smtp.spool.pfree,5m)<{$SMTP.SPOOL.PFREE.WARN}
+        name: 'SMTP relay: Queue volume is running out of space'
+        opdata: 'Available: {ITEM.LASTVALUE1}'
+        priority: WARNING
+        description: The filesystem holding the Postfix queue is filling up.
+        dependencies:
+        - name: 'SMTP relay: Queue volume is almost full'
+          expression: max(/SMTP relay by HTTP/smtp.spool.pfree,5m)<{$SMTP.SPOOL.PFREE.CRIT}
+        tags:
+        - tag: scope
+          value: capacity
+    - uuid: f670b4b324824005987564e86adde657
+      name: HTTPS certificate expiry
+      type: DEPENDENT
+      key: smtp.certificate.expiry
+      delay: '0'
+      units: unixtime
+      preprocessing:
+      - type: PROMETHEUS_PATTERN
+        parameters:
+        - smtp_relay_certificate_expiry_timestamp_seconds
+        - value
+        - ''
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: smtp.metrics.get
+      tags:
+      - tag: component
+        value: certificate
+      triggers:
+      - uuid: '9a98a5df6e944b7e8163145ee8f1d0b9'
+        expression: last(/SMTP relay by HTTP/smtp.certificate.expiry)<now()
+        name: 'SMTP relay: HTTPS certificate has expired'
+        priority: AVERAGE
+        description: The administration certificate has expired.
+        tags:
+        - tag: scope
+          value: security
+      - uuid: f74d4e37b1214e3685a990f110fc46e1
+        expression: (last(/SMTP relay by HTTP/smtp.certificate.expiry)-now())<{$SMTP.CERT.WARN}
+        name: 'SMTP relay: HTTPS certificate expires soon'
+        priority: WARNING
+        description: cert-manager has not renewed the administration certificate in time.
+        dependencies:
+        - name: 'SMTP relay: HTTPS certificate has expired'
+          expression: last(/SMTP relay by HTTP/smtp.certificate.expiry)<now()
+        tags:
+        - tag: scope
+          value: security
+    discovery_rules:
+    - uuid: '2d8ffa444ed84a76aa829014a9d65157'
+      name: Postfix queue discovery
+      type: DEPENDENT
+      key: smtp.queue.discovery
+      delay: '0'
+      item_prototypes:
+      - uuid: '6232842004f844928a6dcbb7c5cace59'
+        name: 'Queue [{#QUEUE}]: Messages'
+        type: DEPENDENT
+        key: smtp.queue.messages[{#QUEUE}]
+        delay: '0'
+        units: '!messages'
+        preprocessing:
+        - type: PROMETHEUS_PATTERN
+          parameters:
+          - smtp_relay_queue_messages{queue="{#QUEUE}"}
+          - value
+          - ''
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: smtp.metrics.get
+        tags:
+        - tag: component
+          value: queue
+      master_item:
+        key: smtp.metrics.get
+      lld_macro_paths:
+      - lld_macro: '{#QUEUE}'
+        path: $.queue
+      preprocessing:
+      - type: PROMETHEUS_TO_JSON
+        parameters:
+        - smtp_relay_queue_messages
+      - type: JAVASCRIPT
+        parameters:
+        - 'return JSON.stringify(JSON.parse(value).map(function (m) { return { ''queue'': m.labels[''queue''] }; }));'
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - '1h'
+    - uuid: '11d4e07c31404f6f86d620cce0da0766'
+      name: Issue category discovery
+      type: DEPENDENT
+      key: smtp.issue.discovery
+      delay: '0'
+      item_prototypes:
+      - uuid: '7b7efcbe51c74db9854faa6b17dd7234'
+        name: 'Issues [{#CATEGORY}]: Events (1h)'
+        type: DEPENDENT
+        key: smtp.issues["{#CATEGORY}"]
+        delay: '0'
+        units: '!events'
+        preprocessing:
+        - type: PROMETHEUS_PATTERN
+          parameters:
+          - smtp_relay_issues{category="{#CATEGORY}"}
+          - value
+          - ''
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: smtp.metrics.get
+        tags:
+        - tag: component
+          value: issues
+        trigger_prototypes:
+        - uuid: aed09e7287794481a328971b17d4af4c
+          expression: last(/SMTP relay by HTTP/smtp.issues["{#CATEGORY}"])>{$SMTP.ISSUES.WARN:"{#CATEGORY}"}
+          name: 'SMTP relay: {#CATEGORY}'
+          opdata: 'Events (1h): {ITEM.LASTVALUE1}'
+          priority: WARNING
+          description: Postfix logged more events of this kind in the last hour than expected. Set {$SMTP.ISSUES.WARN:"<category>"} to tune one category.
+          tags:
+          - tag: scope
+            value: notice
+      master_item:
+        key: smtp.metrics.get
+      lld_macro_paths:
+      - lld_macro: '{#CATEGORY}'
+        path: $.category
+      preprocessing:
+      - type: PROMETHEUS_TO_JSON
+        parameters:
+        - smtp_relay_issues
+      - type: JAVASCRIPT
+        parameters:
+        - 'return JSON.stringify(JSON.parse(value).map(function (m) { return { ''category'': m.labels[''category''] }; }));'
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - '1h'
+    - uuid: '32bada11fb1a40a3b9b0a87b0ad19208'
+      name: Metric collector discovery
+      type: DEPENDENT
+      key: smtp.collector.discovery
+      delay: '0'
+      item_prototypes:
+      - uuid: e382dc56f9d24b0a92721acb6a7af5bb
+        name: 'Collector [{#COLLECTOR}]: Status'
+        type: DEPENDENT
+        key: smtp.collector[{#COLLECTOR}]
+        delay: '0'
+        preprocessing:
+        - type: PROMETHEUS_PATTERN
+          parameters:
+          - smtp_relay_collector_success{collector="{#COLLECTOR}"}
+          - value
+          - ''
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: smtp.metrics.get
+        tags:
+        - tag: component
+          value: service
+        trigger_prototypes:
+        - uuid: '872662258ca84b17afc7b3ac6bc9cad5'
+          expression: max(/SMTP relay by HTTP/smtp.collector[{#COLLECTOR}],10m)=0
+          name: 'SMTP relay: Collector {#COLLECTOR} is failing'
+          priority: AVERAGE
+          description: Related metrics are missing, so their alerts cannot fire. Check the smtp-admin container logs.
+          tags:
+          - tag: scope
+            value: availability
+      master_item:
+        key: smtp.metrics.get
+      lld_macro_paths:
+      - lld_macro: '{#COLLECTOR}'
+        path: $.collector
+      preprocessing:
+      - type: PROMETHEUS_TO_JSON
+        parameters:
+        - smtp_relay_collector_success
+      - type: JAVASCRIPT
+        parameters:
+        - 'return JSON.stringify(JSON.parse(value).map(function (m) { return { ''collector'': m.labels[''collector''] }; }));'
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - '1h'
+    tags:
+    - tag: class
+      value: application
+    - tag: target
+      value: smtp-relay
+    macros:
+    - macro: '{$SMTP.METRICS.URL}'
+      value: http://smtp-relay-metrics.smtp.svc.cluster.local:9154/metrics
+      description: Metrics endpoint. Set automatically on discovered hosts.
+    - macro: '{$SMTP.NODATA.TIME}'
+      value: '5m'
+      description: Alert when no metrics arrive for this long.
+    - macro: '{$SMTP.STALL.TIME}'
+      value: '15m'
+      description: Alert when mail waits this long without any successful delivery.
+    - macro: '{$SMTP.QUEUE.AGE.WARN}'
+      value: '15m'
+      description: Oldest waiting message age, warning.
+    - macro: '{$SMTP.QUEUE.AGE.CRIT}'
+      value: '1h'
+      description: Oldest waiting message age, high.
+    - macro: '{$SMTP.QUEUE.DEPTH.WARN}'
+      value: '25'
+      description: Waiting messages, warning.
+    - macro: '{$SMTP.QUEUE.DEPTH.CRIT}'
+      value: '100'
+      description: Waiting messages, high.
+    - macro: '{$SMTP.BOUNCED.WARN}'
+      value: '5'
+      description: Bounced messages per hour.
+    - macro: '{$SMTP.ISSUES.WARN}'
+      value: '10'
+      description: Classified issue events per hour. Override per category with a macro context.
+    - macro: '{$SMTP.ISSUES.WARN:"Upstream authentication failure"}'
+      value: '0'
+      description: Any authentication failure means the SES credentials need attention.
+    - macro: '{$SMTP.ISSUES.WARN:"Untrusted SMTP client"}'
+      value: '50'
+      description: Rejected clients are expected occasionally.
+    - macro: '{$SMTP.CERT.WARN}'
+      value: '14d'
+      description: Remaining certificate lifetime.
+    - macro: '{$SMTP.SPOOL.PFREE.WARN}'
+      value: '15'
+      description: Queue volume free space, %, warning.
+    - macro: '{$SMTP.SPOOL.PFREE.CRIT}'
+      value: '5'
+      description: Queue volume free space, %, high.
+    dashboards:
+    - uuid: '0f370eeb26904698a9c8dad55a528bf5'
+      name: SMTP relay
+      pages:
+      - widgets:
+        - type: graph
+          width: '36'
+          height: '6'
+          fields:
+          - type: GRAPH
+            name: graphid.0
+            value:
+              host: SMTP relay by HTTP
+              name: 'SMTP relay: Queue depth'
+          - type: STRING
+            name: reference
+            value: SMTPA
+        - type: graph
+          x: '36'
+          width: '36'
+          height: '6'
+          fields:
+          - type: GRAPH
+            name: graphid.0
+            value:
+              host: SMTP relay by HTTP
+              name: 'SMTP relay: Oldest waiting message'
+          - type: STRING
+            name: reference
+            value: SMTPB
+        - type: graph
+          y: '6'
+          width: '36'
+          height: '6'
+          fields:
+          - type: GRAPH
+            name: graphid.0
+            value:
+              host: SMTP relay by HTTP
+              name: 'SMTP relay: Message outcomes (1h)'
+          - type: STRING
+            name: reference
+            value: SMTPC
+        - type: graph
+          x: '36'
+          y: '6'
+          width: '36'
+          height: '6'
+          fields:
+          - type: GRAPH
+            name: graphid.0
+            value:
+              host: SMTP relay by HTTP
+              name: 'SMTP relay: SES handoff delay'
+          - type: STRING
+            name: reference
+            value: SMTPD
+  - uuid: '9eddb855a2314299a85dab866cde166c'
+    template: SMTP relay Kubernetes discovery by HTTP
+    name: SMTP relay Kubernetes discovery by HTTP
+    description: Link to the host that already carries the Kubernetes templates. It reuses {$KUBE.API.URL} and {$KUBE.API.TOKEN} to find SMTP relay metrics Services, and creates a monitored host for each one.
+    groups:
+    - name: Templates/Applications
+    discovery_rules:
+    - uuid: f525429b2b614e3d9d11235f81ed35e4
+      name: SMTP relay discovery
+      type: HTTP_AGENT
+      key: smtp.kube.discovery
+      delay: '5m'
+      timeout: '20s'
+      url: '{$KUBE.API.URL}/api/v1/services'
+      query_fields:
+      - name: labelSelector
+        value: app.kubernetes.io/name=smtp-relay,app.kubernetes.io/component=metrics
+      headers:
+      - name: Authorization
+        value: Bearer {$KUBE.API.TOKEN}
+      description: Finds Services labelled app.kubernetes.io/name=smtp-relay and app.kubernetes.io/component=metrics.
+      host_prototypes:
+      - uuid: cf8d2e85fee449f293e67a16bacb4cf0
+        host: SMTP relay {#KUBE.NAMESPACE} {#SMTP.RELEASE}
+        name: 'SMTP relay: {#KUBE.NAMESPACE}/{#SMTP.RELEASE}'
+        group_links:
+        - group:
+            name: Applications
+        templates:
+        - name: SMTP relay by HTTP
+        macros:
+        - macro: '{$SMTP.METRICS.URL}'
+          value: '{#SMTP.METRICS.URL}'
+        tags:
+        - tag: kubernetes-namespace
+          value: '{#KUBE.NAMESPACE}'
+        - tag: service
+          value: smtp-relay
+      preprocessing:
+      - type: JAVASCRIPT
+        parameters:
+        - |-
+          var list = JSON.parse(value);
+          if (!Array.isArray(list.items)) {
+              throw 'Unexpected Kubernetes API response';
+          }
+          return JSON.stringify(list.items.map(function (service) {
+              var ports = service.spec.ports || [];
+              var port = ports.filter(function (p) { return p.name === 'metrics'; })[0] || ports[0];
+              var address = service.metadata.name + '.' + service.metadata.namespace + '.svc.{$SMTP.CLUSTER.DOMAIN}';
+              var balancer = service.status && service.status.loadBalancer && service.status.loadBalancer.ingress;
+              if (service.spec.type === 'LoadBalancer' && balancer && balancer.length) {
+                  address = balancer[0].ip || balancer[0].hostname || address;
+              }
+              var labels = service.metadata.labels || {};
+              return {
+                  '{#KUBE.NAMESPACE}': service.metadata.namespace,
+                  '{#SMTP.RELEASE}': labels['app.kubernetes.io/instance'] || service.metadata.name,
+                  '{#SMTP.METRICS.URL}': 'http://' + address + ':' + port.port + '/metrics'
+              };
+          }));
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - '1h'
+    tags:
+    - tag: class
+      value: software
+    - tag: target
+      value: smtp-relay
+    macros:
+    - macro: '{$SMTP.CLUSTER.DOMAIN}'
+      value: cluster.local
+      description: Kubernetes cluster DNS domain.
+  graphs:
+  - uuid: '7e8d8bd2ceb643309ff55f3a727f05f2'
+    name: 'SMTP relay: Queue depth'
+    ymin_type_1: FIXED
+    graph_items:
+    - sortorder: '0'
+      drawtype: FILLED_REGION
+      color: C0392B
+      calc_fnc: ALL
+      item:
+        host: SMTP relay by HTTP
+        key: smtp.queue.waiting
+  - uuid: baee4c2c847f43e3a3a48311b6bacd6a
+    name: 'SMTP relay: Oldest waiting message'
+    ymin_type_1: FIXED
+    graph_items:
+    - sortorder: '0'
+      drawtype: FILLED_REGION
+      color: D68910
+      calc_fnc: ALL
+      item:
+        host: SMTP relay by HTTP
+        key: smtp.queue.oldest
+  - uuid: '826319ba6a364288b922df038e45a873'
+    name: 'SMTP relay: Message outcomes (1h)'
+    ymin_type_1: FIXED
+    graph_items:
+    - sortorder: '0'
+      drawtype: BOLD_LINE
+      color: '1E8449'
+      calc_fnc: ALL
+      item:
+        host: SMTP relay by HTTP
+        key: smtp.messages[delivered,1h]
+    - sortorder: '1'
+      color: '2E86C1'
+      calc_fnc: ALL
+      item:
+        host: SMTP relay by HTTP
+        key: smtp.messages[accepted,1h]
+    - sortorder: '2'
+      color: D68910
+      calc_fnc: ALL
+      item:
+        host: SMTP relay by HTTP
+        key: smtp.messages[deferred,1h]
+    - sortorder: '3'
+      color: C0392B
+      calc_fnc: ALL
+      item:
+        host: SMTP relay by HTTP
+        key: smtp.messages[bounced,1h]
+    - sortorder: '4'
+      color: '7D3C98'
+      calc_fnc: ALL
+      item:
+        host: SMTP relay by HTTP
+        key: smtp.messages[rejected,1h]
+  - uuid: '4b0e25051ea2419aa8f55247bc5c1867'
+    name: 'SMTP relay: SES handoff delay'
+    ymin_type_1: FIXED
+    graph_items:
+    - sortorder: '0'
+      drawtype: BOLD_LINE
+      color: '2E86C1'
+      calc_fnc: ALL
+      item:
+        host: SMTP relay by HTTP
+        key: smtp.delivery.delay.p95

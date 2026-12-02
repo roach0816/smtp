@@ -1,15 +1,16 @@
 {{define "certificate"}}
 {{template "head" .}}
-<section class="narrow">
-  <p class="eyebrow">HTTPS</p>
+<section>
+  <div class="title-row"><div>
   <h1>Certificate</h1>
   <p class="lede">Request and manage the admin interface certificate through cert-manager. These settings are stored in Kubernetes, not in Git or Helm values.</p>
+  </div></div>
   {{template "alerts" .}}
-  {{if .CertificateError}}<div class="alert warning" role="status">Certificate status is unavailable: {{.CertificateError}}</div>{{end}}
-  {{if .IssuerError}}<div class="alert warning" role="status">Issuer discovery is unavailable: {{.IssuerError}}</div>{{end}}
-  {{if .ProgressError}}<div class="alert warning" role="status">Issuance progress is partially unavailable: {{.ProgressError}}</div>{{end}}
+  {{if .CertificateError}}<div class="alert warning" role="status">{{template "icon" "alert"}}<span>Certificate status is unavailable: {{.CertificateError}}</span></div>{{end}}
+  {{if .IssuerError}}<div class="alert warning" role="status">{{template "icon" "alert"}}<span>Issuer discovery is unavailable: {{.IssuerError}}</span></div>{{end}}
+  {{if .ProgressError}}<div class="alert warning" role="status">{{template "icon" "alert"}}<span>Issuance progress is partially unavailable: {{.ProgressError}}</span></div>{{end}}
 
-  <div class="certificate-card">
+  <div class="card section-gap">
     <div class="certificate-heading">
       <div>
         <h2>Current certificate</h2>
@@ -46,7 +47,6 @@
   <details class="issuance-card" {{if .CertificateProgress.InProgress}}open{{end}}>
     <summary class="issuance-summary">
       <span class="issuance-summary-title">
-        <span class="eyebrow">cert-manager</span>
         <span class="issuance-heading">Issuance progress</span>
       </span>
       {{if .CertificateProgress.InProgress}}<span class="issuance-state active">Refreshing every 5 seconds</span>{{else}}<span class="issuance-state">Show details</span>{{end}}
@@ -70,7 +70,7 @@
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     <fieldset>
       <legend>Let's Encrypt through cert-manager</legend>
-      <p class="muted">The list is discovered from cert-manager automatically and includes ACME issuers only.</p>
+      <p class="config-description">The list is discovered from cert-manager automatically and includes ACME issuers only.</p>
       <label>Certificate DNS name
         <input name="dns_name" value="{{.CertificateConfig.DNSName}}" required autocomplete="off" spellcheck="false" placeholder="smtp2.example.com">
       </label>
@@ -83,9 +83,7 @@
         </select>
       </label>
       {{if not .HasReadyIssuer}}
-      <div class="alert warning" role="status">
-        No ready ACME Issuer was found. cert-manager still needs an Issuer configured for the DNS provider that hosts this domain.
-      </div>
+      <div class="alert warning" role="status">{{template "icon" "alert"}}<span>No ready ACME Issuer was found. cert-manager still needs an Issuer configured for the DNS provider that hosts this domain.</span></div>
       {{end}}
     </fieldset>
     <div class="actions">
