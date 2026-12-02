@@ -97,7 +97,7 @@ for (n,k,metric,label,macro,protos) in [
    trig('SMTP relay: Collector {#COLLECTOR} is failing',f"max({f('smtp.collector[{#COLLECTOR}]')},10m)=0",'AVERAGE','Related metrics are missing, so their alerts cannot fire. Check the smtp-admin container logs.','availability',proto=True)])]),
 ]:
     l=lld(n,k,metric,(macro,f"$.{label}"),protos); l['preprocessing'].insert(1,js(label)); llds.append(l)
-macros=[('{$SMTP.METRICS.URL}','http://smtp-relay-metrics.smtp.svc.cluster.local:9154/metrics','Metrics endpoint. Set automatically on discovered hosts.'),
+macros=[('{$SMTP.METRICS.URL}','http://smtp-relay-metrics.smtp.svc:9154/metrics','Metrics endpoint. Set automatically on discovered hosts.'),
 ('{$SMTP.NODATA.TIME}','5m','Alert when no metrics arrive for this long.'),
 ('{$SMTP.STALL.TIME}','15m','Alert when mail waits this long without any successful delivery.'),
 ('{$SMTP.QUEUE.AGE.WARN}','15m','Oldest waiting message age, warning.'),('{$SMTP.QUEUE.AGE.CRIT}','1h','Oldest waiting message age, high.'),
@@ -125,7 +125,9 @@ if (!Array.isArray(list.items)) {
 return JSON.stringify(list.items.map(function (service) {
     var ports = service.spec.ports || [];
     var port = ports.filter(function (p) { return p.name === 'metrics'; })[0] || ports[0];
-    var address = service.metadata.name + '.' + service.metadata.namespace + '.svc.{$SMTP.CLUSTER.DOMAIN}';
+    // The short form resolves through the cluster search domains. The full
+    // name is tried against other search domains first, which can fail on Alpine.
+    var address = service.metadata.name + '.' + service.metadata.namespace + '.svc';
     var balancer = service.status && service.status.loadBalancer && service.status.loadBalancer.ingress;
     if (service.spec.type === 'LoadBalancer' && balancer && balancer.length) {
         address = balancer[0].ip || balancer[0].hostname || address;
@@ -141,7 +143,7 @@ disc={'uuid':U('D'),'template':D,'name':D,'description':'Link to the host that a
  'discovery_rules':[{'uuid':U('l:kube'),'name':'SMTP relay discovery','type':'HTTP_AGENT','key':'smtp.kube.discovery','delay':'5m','timeout':'20s','url':'{$KUBE.API.URL}/api/v1/services','query_fields':[{'name':'labelSelector','value':'app.kubernetes.io/name=smtp-relay,app.kubernetes.io/component=metrics'}],'headers':[{'name':'Authorization','value':'Bearer {$KUBE.API.TOKEN}'}],'description':'Finds Services labelled app.kubernetes.io/name=smtp-relay and app.kubernetes.io/component=metrics.',
   'host_prototypes':[{'uuid':U('hp'),'host':'SMTP relay {#KUBE.NAMESPACE} {#SMTP.RELEASE}','name':'SMTP relay: {#KUBE.NAMESPACE}/{#SMTP.RELEASE}','group_links':[{'group':{'name':'Applications'}}],'templates':[{'name':T}],'macros':[{'macro':'{$SMTP.METRICS.URL}','value':'{#SMTP.METRICS.URL}'}],'tags':[{'tag':'kubernetes-namespace','value':'{#KUBE.NAMESPACE}'},{'tag':'service','value':'smtp-relay'}]}],
   'preprocessing':[{'type':'JAVASCRIPT','parameters':[JS]},{'type':'DISCARD_UNCHANGED_HEARTBEAT','parameters':['1h']}]}],
- 'tags':[{'tag':'class','value':'software'},{'tag':'target','value':'smtp-relay'}],'macros':[{'macro':'{$SMTP.CLUSTER.DOMAIN}','value':'cluster.local','description':'Kubernetes cluster DNS domain.'}]}
+ 'tags':[{'tag':'class','value':'software'},{'tag':'target','value':'smtp-relay'}]}
 G='a571c0d144b14fd4a87a9d9b2aa9fcd6'
 
 base={'version':'7.0','template_groups':[{'uuid':G,'name':'Templates/Applications'}],'host_groups':[{'uuid':G,'name':'Applications'}],'templates':[main,disc],'graphs':graphs}
@@ -151,7 +153,7 @@ base={'version':'7.0','template_groups':[{'uuid':G,'name':'Templates/Application
 # the older one updates it in place and keeps history and discovered hosts.
 import copy
 main8,disc8=copy.deepcopy(main),copy.deepcopy(disc)
-VENDOR={'name':'smtp-relay','version':'8.0-1'}
+VENDOR={'name':'smtp-relay','version':'8.0-2'}
 TLS_JS="""var params = JSON.parse(value);
 var verify = String(params.tls_verify).trim().toLowerCase();
 if (['none', 'peer', 'full'].indexOf(verify) === -1) {
@@ -195,8 +197,7 @@ disc8['macros']=[
  {'macro':'{$HTTP.TLS.VERIFY}','value':'full','description':'Kubernetes API certificate verification: none, peer, or full. Override for this template only with the context "SMTP relay".','config':cfg('TLS certificate verification','Advanced connection',5,'Disable only for a Kubernetes API certificate that the Zabbix server or proxy cannot trust.',options=[('full','Full verification'),('peer','Certificate chain only'),('none','Disabled')])},
  {'macro':'{$KUBE.API.TOKEN}','type':'SECRET_TEXT','description':'Service account bearer token.','config':cfg('API token','Connection',2,'The token used by the Kubernetes templates.',True)},
  {'macro':'{$KUBE.API.URL}','value':'https://kubernetes.default.svc','description':'Kubernetes API endpoint URL.','config':cfg('Kubernetes API URL','Connection',1,'For example https://kubernetes.default.svc from inside the cluster.',True)},
- {'macro':'{$KUBE.HTTP.PROXY}','description':'HTTP proxy for Kubernetes API requests. Leave empty for a direct connection.','config':cfg('HTTP proxy','Advanced connection',4)},
- {'macro':'{$SMTP.CLUSTER.DOMAIN}','value':'cluster.local','description':'Kubernetes cluster DNS domain.','config':cfg('Cluster DNS domain','Advanced connection',3)}]
+ {'macro':'{$KUBE.HTTP.PROXY}','description':'HTTP proxy for Kubernetes API requests. Leave empty for a direct connection.','config':cfg('HTTP proxy','Advanced connection',4)}]
 LABELS={'{$SMTP.METRICS.URL}':('Metrics URL','Connection',True),'{$SMTP.NODATA.TIME}':('No data for','Availability',False),'{$SMTP.STALL.TIME}':('Delivery stalled after','Availability',False),
  '{$SMTP.QUEUE.AGE.WARN}':('Oldest message age, warning','Queue',False),'{$SMTP.QUEUE.AGE.CRIT}':('Oldest message age, high','Queue',False),'{$SMTP.QUEUE.DEPTH.WARN}':('Waiting messages, warning','Queue',False),'{$SMTP.QUEUE.DEPTH.CRIT}':('Waiting messages, high','Queue',False),
  '{$SMTP.BOUNCED.WARN}':('Bounced messages per hour','Delivery',False),'{$SMTP.ISSUES.WARN}':('Issue events per hour','Delivery',False),'{$SMTP.CERT.WARN}':('Certificate lifetime left','Certificate and storage',False),

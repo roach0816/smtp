@@ -22,7 +22,7 @@ zabbix_export:
       Link `SMTP relay Kubernetes discovery by HTTP` to the Kubernetes host instead to create this host automatically. To add it by hand, set the metrics URL of the `smtp-relay-metrics` Service.
     vendor:
       name: smtp-relay
-      version: '8.0-1'
+      version: '8.0-2'
     groups:
     - name: Templates/Applications
     items:
@@ -641,7 +641,7 @@ zabbix_export:
       value: smtp-relay
     macros:
     - macro: '{$SMTP.METRICS.URL}'
-      value: http://smtp-relay-metrics.smtp.svc.cluster.local:9154/metrics
+      value: http://smtp-relay-metrics.smtp.svc:9154/metrics
       description: Metrics endpoint. Set automatically on discovered hosts.
       config:
         type: TEXT
@@ -1351,7 +1351,7 @@ zabbix_export:
       Link this template to the host that carries `Kubernetes Cluster by HTTP` or the older Kubernetes templates. It uses the same API URL and token. Certificate verification follows `{$HTTP.TLS.VERIFY}`.
     vendor:
       name: smtp-relay
-      version: '8.0-1'
+      version: '8.0-2'
     groups:
     - name: Templates/Applications
     discovery_rules:
@@ -1426,7 +1426,9 @@ zabbix_export:
           return JSON.stringify(list.items.map(function (service) {
               var ports = service.spec.ports || [];
               var port = ports.filter(function (p) { return p.name === 'metrics'; })[0] || ports[0];
-              var address = service.metadata.name + '.' + service.metadata.namespace + '.svc.{$SMTP.CLUSTER.DOMAIN}';
+              // The short form resolves through the cluster search domains. The full
+              // name is tried against other search domains first, which can fail on Alpine.
+              var address = service.metadata.name + '.' + service.metadata.namespace + '.svc';
               var balancer = service.status && service.status.loadBalancer && service.status.loadBalancer.ingress;
               if (service.spec.type === 'LoadBalancer' && balancer && balancer.length) {
                   address = balancer[0].ip || balancer[0].hostname || address;
@@ -1488,14 +1490,6 @@ zabbix_export:
         priority: '4'
         section_name: Advanced connection
         label: HTTP proxy
-    - macro: '{$SMTP.CLUSTER.DOMAIN}'
-      value: cluster.local
-      description: Kubernetes cluster DNS domain.
-      config:
-        type: TEXT
-        priority: '3'
-        section_name: Advanced connection
-        label: Cluster DNS domain
   graphs:
   - uuid: '7e8d8bd2ceb643309ff55f3a727f05f2'
     name: 'SMTP relay: Queue depth'

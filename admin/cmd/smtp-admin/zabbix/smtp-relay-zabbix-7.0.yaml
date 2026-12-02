@@ -627,7 +627,7 @@ zabbix_export:
       value: smtp-relay
     macros:
     - macro: '{$SMTP.METRICS.URL}'
-      value: http://smtp-relay-metrics.smtp.svc.cluster.local:9154/metrics
+      value: http://smtp-relay-metrics.smtp.svc:9154/metrics
       description: Metrics endpoint. Set automatically on discovered hosts.
     - macro: '{$SMTP.NODATA.TIME}'
       value: '5m'
@@ -774,7 +774,9 @@ zabbix_export:
           return JSON.stringify(list.items.map(function (service) {
               var ports = service.spec.ports || [];
               var port = ports.filter(function (p) { return p.name === 'metrics'; })[0] || ports[0];
-              var address = service.metadata.name + '.' + service.metadata.namespace + '.svc.{$SMTP.CLUSTER.DOMAIN}';
+              // The short form resolves through the cluster search domains. The full
+              // name is tried against other search domains first, which can fail on Alpine.
+              var address = service.metadata.name + '.' + service.metadata.namespace + '.svc';
               var balancer = service.status && service.status.loadBalancer && service.status.loadBalancer.ingress;
               if (service.spec.type === 'LoadBalancer' && balancer && balancer.length) {
                   address = balancer[0].ip || balancer[0].hostname || address;
@@ -794,10 +796,6 @@ zabbix_export:
       value: software
     - tag: target
       value: smtp-relay
-    macros:
-    - macro: '{$SMTP.CLUSTER.DOMAIN}'
-      value: cluster.local
-      description: Kubernetes cluster DNS domain.
   graphs:
   - uuid: '7e8d8bd2ceb643309ff55f3a727f05f2'
     name: 'SMTP relay: Queue depth'
