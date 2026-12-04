@@ -72,7 +72,7 @@
       <legend>Let's Encrypt through cert-manager</legend>
       <p class="config-description">The list is discovered from cert-manager automatically and includes ACME issuers only.</p>
       <label>Certificate DNS name
-        <input name="dns_name" value="{{.CertificateConfig.DNSName}}" required autocomplete="off" spellcheck="false" placeholder="smtp2.example.com">
+        <input name="dns_name" value="{{.CertificateConfig.DNSName}}" required autocomplete="off" spellcheck="false" placeholder="smtp2.example.com" autocapitalize="none" autocorrect="off">
       </label>
       <label>Certificate issuer
         <select name="issuer_ref" required>

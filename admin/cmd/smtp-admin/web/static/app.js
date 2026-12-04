@@ -79,3 +79,14 @@ if (restartWatch) {
   };
   window.setTimeout(check, 2500);
 }
+
+// On phones the navigation is a horizontally scrolling row; keep the current
+// page's tab in view instead of leaving it clipped at the edge.
+const currentNav = document.querySelector('.sidebar nav [aria-current]');
+if (currentNav) {
+  const nav = currentNav.parentElement;
+  if (nav.scrollWidth > nav.clientWidth) {
+    const offset = currentNav.getBoundingClientRect().left - nav.getBoundingClientRect().left;
+    nav.scrollLeft += offset - (nav.clientWidth - currentNav.offsetWidth) / 2;
+  }
+}

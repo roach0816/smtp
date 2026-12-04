@@ -2,8 +2,8 @@ apiVersion: v2
 name: smtp-relay
 description: Postfix SES relay with a lightweight local administration interface
 type: application
-version: 0.16.0
-appVersion: "0.16.0"
+version: 0.17.0
+appVersion: "0.17.0"
 dependencies:
   - name: mail
     version: 5.1.0

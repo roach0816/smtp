@@ -2,7 +2,7 @@
 
 This repository deploys a Postfix-to-Amazon-SES relay through Rancher
 Continuous Delivery (Fleet), together with a small local administration UI.
-The current application release is **0.16.0**.
+The current application release is **0.17.0**.
 The UI provides:
 
 1. A first-run configuration wizard and ongoing configuration editor.
@@ -37,7 +37,7 @@ external identity provider, analytics, or telemetry.
 - Metrics Service: `ClusterIP`, TCP/9154, inside the cluster only
 - Queue: 1 Gi persistent volume
 - Postfix image: `boky/postfix:5.1.0`, including native ARM64 support
-- Admin image: `ghcr.io/roach0816/smtp-admin:0.16.0`
+- Admin image: `ghcr.io/roach0816/smtp-admin:0.17.0`
 
 The pinned upstream Postfix chart is vendored at
 `deploy/smtp/charts/mail-5.1.0.tgz`. Rancher Fleet requires local Helm-chart
@@ -72,21 +72,14 @@ Kubernetes Secrets prevent values from being stored in this repository, but
 they are not automatically encrypted in every cluster datastore. Consider
 enabling [K3s secrets encryption](https://docs.k3s.io/security/secrets-encryption).
 
-## 1. Rotate the previously shared SES credential
-
-The SES SMTP username/access-key ID from the original Compose file was shared
-in plaintext. Disable/delete it in AWS and create new **SES SMTP credentials
-for us-east-1**. An SES SMTP password is not the same as an AWS secret access
-key.
-
-## 2. Build the admin image
+## 1. Build the admin image
 
 Pushing the `admin/` directory to `main` starts
 [the image workflow](.github/workflows/admin-image.yml). It publishes an
 ARM64/AMD64 image to:
 
 ```text
-ghcr.io/roach0816/smtp-admin:0.16.0
+ghcr.io/roach0816/smtp-admin:0.17.0
 ```
 
 Before deploying, confirm the workflow completed and make the GHCR package
@@ -94,7 +87,7 @@ public. If it must remain private, create a registry pull Secret in the `smtp`
 namespace and add it under `mail.imagePullSecrets` in
 `deploy/smtp/values.yaml`.
 
-## 3. Review storage and local network ranges
+## 2. Review storage and local network ranges
 
 The chart uses the cluster's default StorageClass. Standard K3s normally uses
 `local-path`; this keeps queued mail across pod restarts but pins the volume
@@ -169,7 +162,7 @@ self-signed certificate. Completed steps show their cert-manager transition
 time. Order and DNS steps use a clearly labeled **Completed by** handoff time
 when cert-manager does not expose a dedicated completion timestamp.
 
-## 4. Add the repository to Rancher Continuous Delivery
+## 3. Add the repository to Rancher Continuous Delivery
 
 Push the repository, then in Rancher:
 
@@ -192,7 +185,7 @@ admin Service deliberately publishes the not-yet-ready pod so the wizard
 remains accessible. The Fleet bundle becomes Ready after the wizard saves
 configuration and restarts the pod.
 
-## 5. Complete the first-run wizard
+## 4. Complete the first-run wizard
 
 Open the interface through any eligible K3s node:
 
@@ -217,7 +210,7 @@ The wizard requests:
 The defaults match the previous relay, but nothing becomes active until the
 form is submitted. After saving, wait about 15 seconds and sign in again.
 
-## 6. Verify and cut over DNS
+## 5. Verify and cut over DNS
 
 Check the completed rollout and Services:
 
@@ -289,9 +282,10 @@ the root value. Run this before committing a release:
 ```
 
 The image workflow runs the same check and refuses to publish mismatched or
-malformed versions. Release `0.16.0` is a MINOR increment from `0.15.1`. The
-admin interface's desktop navigation now stays fixed and scrolls independently
-of the page.
+malformed versions. Release `0.17.0` is a MINOR increment from `0.16.0`. The
+admin interface is reworked for phones: a pinned top bar, a sign-in page that
+fits the screen, form fields that do not trigger iOS zoom, queue cards, larger
+touch targets, and Add to Home Screen support.
 
 ### Releasing without a deployment gap
 

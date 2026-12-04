@@ -502,7 +502,7 @@ func TestSummarizeQueue(t *testing.T) {
 
 func TestTemplatesRender(t *testing.T) {
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.16.0-test" },
+		"appVersion":    func() string { return "0.17.0-test" },
 		"formatTime":    func(int64) string { return "now" },
 		"formatBytes":   formatBytes,
 		"formatAge":     func(int64) string { return "20m" },
@@ -532,7 +532,7 @@ func TestTemplatesRender(t *testing.T) {
 
 func TestDashboardConfigurationAndCertificatePresentation(t *testing.T) {
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.16.0-test" },
+		"appVersion":    func() string { return "0.17.0-test" },
 		"formatTime":    func(int64) string { return "now" },
 		"formatBytes":   formatBytes,
 		"formatAge":     func(int64) string { return "20m" },
@@ -565,7 +565,7 @@ func TestDashboardConfigurationAndCertificatePresentation(t *testing.T) {
 	if !strings.Contains(dashboard, "Previous 24h: 10") || !strings.Contains(dashboard, "Same point in June: $0.0052") || !strings.Contains(dashboard, "trend-down") {
 		t.Fatal("dashboard omitted period comparisons")
 	}
-	if strings.Contains(dashboard, "no telemetry or external assets") || !strings.Contains(dashboard, "SMTP Relay 0.16.0-test</footer>") {
+	if strings.Contains(dashboard, "no telemetry or external assets") || !strings.Contains(dashboard, "SMTP Relay 0.17.0-test</footer>") {
 		t.Fatal("footer was not simplified")
 	}
 
@@ -585,6 +585,12 @@ func TestDashboardConfigurationAndCertificatePresentation(t *testing.T) {
 	}
 	if !bytes.Contains(style, []byte("align-items: stretch")) || !bytes.Contains(style, []byte("min-height: 2.5em")) {
 		t.Fatal("configuration card or field alignment rules are missing")
+	}
+	if !bytes.Contains(style, []byte("input, textarea, select { font-size: 16px; }")) {
+		t.Fatal("mobile form fields must be at least 16px so iOS does not zoom on focus")
+	}
+	if !strings.Contains(dashboard, `rel="manifest"`) || !strings.Contains(dashboard, `rel="apple-touch-icon"`) {
+		t.Fatal("mobile home-screen metadata is missing")
 	}
 
 	idle := render("certificate", pageData{Title: "Certificate", CertificateProgress: certificateProgressView{Visible: true, Steps: []certificateProgressStep{{Name: "Certificate ready", State: "Complete", Class: "progress-complete", Completion: "Completed Jul 22, 10:42 AM EDT"}}}})
@@ -933,7 +939,7 @@ func TestWriteUIPreview(t *testing.T) {
 		t.Skip("SMTP_ADMIN_PREVIEW_DIR is not set")
 	}
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.16.0-preview" },
+		"appVersion":    func() string { return "0.17.0-preview" },
 		"formatTime":    func(int64) string { return "2026-07-21 09:45 EDT" },
 		"formatBytes":   formatBytes,
 		"formatAge":     func(int64) string { return "20m" },
@@ -958,6 +964,7 @@ func TestWriteUIPreview(t *testing.T) {
 		data pageData
 	}{
 		"index.html": {name: "setup", data: pageData{Title: "First-run setup", CSRF: "preview", Config: defaultConfig()}},
+		"login.html": {name: "login", data: pageData{Title: "Sign in"}},
 		"config.html": {name: "config", data: pageData{Title: "Configuration", CSRF: "preview", Config: func() smtpConfig {
 			config := defaultConfig()
 			config.MessageSizeLimit = "26214400"
@@ -1005,7 +1012,12 @@ func TestWriteUIPreview(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, filename := range []string{"style.css", "app.js", "favicon.svg"} {
+	staticEntries, err := webFiles.ReadDir("web/static")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range staticEntries {
+		filename := entry.Name()
 		content, err := webFiles.ReadFile("web/static/" + filename)
 		if err != nil {
 			t.Fatal(err)

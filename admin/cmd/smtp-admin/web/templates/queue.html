@@ -101,22 +101,22 @@
   </div>
   {{if .Queue}}
   <div class="table-wrap">
-    <table>
+    <table class="queue-table">
       <thead>
         <tr><th>Message</th><th>Sender and recipients</th><th>Age</th><th>Size</th><th>Actions</th></tr>
       </thead>
       <tbody>
       {{range .Queue}}
         <tr>
-          <td><code>{{.QueueID}}</code><br><span class="badge {{.QueueName}}">{{.QueueName}}</span></td>
-          <td>
+          <td data-label="Message"><code>{{.QueueID}}</code><br><span class="badge {{.QueueName}}">{{.QueueName}}</span></td>
+          <td data-label="Sender and recipients">
             <strong>{{if .Sender}}{{.Sender}}{{else}}&lt;empty sender&gt;{{end}}</strong>
             <div class="recipient">{{recipientList .Recipients}}</div>
             {{with delayReason .Recipients}}<div class="delay">{{.}}</div>{{end}}
           </td>
-          <td class="nowrap"><span title="{{formatTime .ArrivalTime}}">{{formatAge .ArrivalTime}}</span></td>
-          <td class="nowrap">{{formatBytes .MessageSize}}</td>
-          <td>
+          <td class="nowrap" data-label="Age"><span title="{{formatTime .ArrivalTime}}">{{formatAge .ArrivalTime}}</span></td>
+          <td class="nowrap" data-label="Size">{{formatBytes .MessageSize}}</td>
+          <td data-label="Actions">
             <form method="post" action="/queue/action" class="queue-actions">
               <input type="hidden" name="csrf" value="{{$.CSRF}}">
               <input type="hidden" name="queue_id" value="{{.QueueID}}">

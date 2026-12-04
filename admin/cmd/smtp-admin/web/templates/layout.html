@@ -18,8 +18,18 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="light dark">
+  <meta name="format-detection" content="telephone=no">
+{{- if .Authenticated}}
+  <meta name="theme-color" content="#10221b" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b110e" media="(prefers-color-scheme: dark)">
+{{- else}}
+  <meta name="theme-color" content="#f5f7f6" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0f1613" media="(prefers-color-scheme: dark)">
+{{- end}}
   <title>{{.Title}} · SMTP Relay</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+  <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
+  <link rel="manifest" href="/static/manifest.json">
   <link rel="stylesheet" href="/static/style.css?v={{appVersion}}">
   <script src="/static/app.js?v={{appVersion}}" defer></script>
 </head>
@@ -87,10 +97,10 @@
   <legend>Relay identity</legend>
   <div class="grid two">
     <label>Postfix hostname
-      <input name="hostname" value="{{.Config.Hostname}}" required autocomplete="off" placeholder="smtp.example.com">
+      <input name="hostname" value="{{.Config.Hostname}}" required autocomplete="off" placeholder="smtp.example.com" autocapitalize="none" autocorrect="off" spellcheck="false">
     </label>
     <label>Time zone
-      <input name="timezone" value="{{.Config.Timezone}}" required autocomplete="off" placeholder="America/New_York">
+      <input name="timezone" value="{{.Config.Timezone}}" required autocomplete="off" placeholder="America/New_York" autocapitalize="none" autocorrect="off" spellcheck="false">
     </label>
   </div>
 </fieldset>
@@ -98,11 +108,11 @@
 <fieldset>
   <legend>Amazon SES relay</legend>
   <label>Relay host
-    <input name="relay_host" value="{{.Config.RelayHost}}" required autocomplete="off" placeholder="[email-smtp.us-east-1.amazonaws.com]:587">
+    <input name="relay_host" value="{{.Config.RelayHost}}" required autocomplete="off" placeholder="[email-smtp.us-east-1.amazonaws.com]:587" autocapitalize="none" autocorrect="off" spellcheck="false">
   </label>
   <div class="grid two">
     <label>SES SMTP username
-      <input name="relay_username" value="{{.Config.RelayUsername}}" required autocomplete="off" spellcheck="false">
+      <input name="relay_username" value="{{.Config.RelayUsername}}" required autocomplete="off" spellcheck="false" autocapitalize="none" autocorrect="off">
     </label>
     <label>SES SMTP password
       <input type="password" name="relay_password" {{if not .Configured}}required{{end}} autocomplete="new-password">
@@ -120,11 +130,11 @@
 <fieldset>
   <legend>Relay policy</legend>
   <label>Allowed sender domains
-    <textarea name="allowed_sender_domains" rows="2" required spellcheck="false">{{.Config.AllowedSenderDomains}}</textarea>
+    <textarea name="allowed_sender_domains" rows="2" required spellcheck="false" autocapitalize="none" autocorrect="off">{{.Config.AllowedSenderDomains}}</textarea>
     <small>Space-separated domains. Only these From domains may relay.</small>
   </label>
   <label>Trusted client networks
-    <textarea name="my_networks" rows="3" required spellcheck="false">{{.Config.MyNetworks}}</textarea>
+    <textarea name="my_networks" rows="3" required spellcheck="false" autocapitalize="none" autocorrect="off">{{.Config.MyNetworks}}</textarea>
     <small>Private or loopback CIDRs only, separated by spaces.</small>
   </label>
 </fieldset>
@@ -133,7 +143,7 @@
   <summary>Advanced Postfix settings</summary>
   <div class="details-body">
     <label>Recipient restrictions
-      <input name="recipient_restrictions" value="{{.Config.RecipientRestrictions}}" required spellcheck="false">
+      <input name="recipient_restrictions" value="{{.Config.RecipientRestrictions}}" required spellcheck="false" autocapitalize="none" autocorrect="off">
     </label>
     <label>Container log format
       <select name="log_format">

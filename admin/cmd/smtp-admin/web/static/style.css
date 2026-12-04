@@ -63,6 +63,9 @@
 }
 
 * { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+/* Remove double-tap-to-zoom delay on controls; pinch zoom still works. */
+a, button, input, select, textarea, label, summary { touch-action: manipulation; }
 body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--text); line-height: 1.5; -webkit-font-smoothing: antialiased; }
 a { color: var(--accent); }
 h1, h2, p { margin: 0; }
@@ -90,7 +93,8 @@ small { font-size: .8rem; }
 .sidebar-end form { margin: 0; }
 .site-footer { padding: 0 11px; color: var(--sidebar-text); font-size: .76rem; opacity: .75; }
 .container { width: 100%; max-width: 1320px; margin: 0 auto; padding: 34px 36px 60px; }
-.centered-shell { display: grid; min-height: 100vh; grid-template-rows: 1fr auto; }
+/* dvh tracks the visible area on mobile browsers, so the footer is not pushed below the fold. */
+.centered-shell { display: grid; min-height: 100vh; min-height: 100dvh; grid-template-rows: 1fr auto; }
 .centered-shell .container { align-self: center; padding: 40px 20px; }
 .centered-shell .site-footer { padding: 24px; color: var(--muted); text-align: center; opacity: 1; }
 .narrow { width: min(780px, 100%); margin: 0 auto; }
@@ -103,10 +107,10 @@ small { font-size: .8rem; }
 .center .button { margin-top: 18px; }
 
 /* Page heading */
-.title-row { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; margin-bottom: 24px; }
+.title-row { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 16px 24px; margin-bottom: 24px; }
 .eyebrow { margin: 0 0 4px; color: var(--accent); font-size: .74rem; font-weight: 650; letter-spacing: .04em; }
 .lede { max-width: 72ch; margin-top: 6px; color: var(--muted); }
-.page-actions { display: flex; flex: none; flex-wrap: wrap; gap: 9px; }
+.page-actions { display: flex; flex: 0 1 auto; flex-wrap: wrap; gap: 9px; }
 .page-actions form { margin: 0; }
 
 /* Controls */
@@ -306,6 +310,19 @@ dialog p { margin-top: 8px; color: var(--muted); overflow-wrap: anywhere; }
   html { overscroll-behavior-y: none; }
 }
 
+/* Touch devices: iOS zooms into any field under 16px when it is focused. */
+@media (max-width: 860px), (pointer: coarse) {
+  input, textarea, select { font-size: 16px; }
+  input:not([type=checkbox]):not([type=radio]), select { min-height: 44px; }
+}
+
+/* Touch devices: comfortable tap targets (Apple HIG 44pt; WCAG 2.5.8). */
+@media (pointer: coarse) {
+  button, .button { min-height: 44px; }
+  .queue-actions button { min-height: 40px; }
+  .sidebar nav a, .sidebar .link-button { min-height: 40px; }
+}
+
 @media (max-width: 1180px) {
   .overview-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .detail-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); }
@@ -315,10 +332,14 @@ dialog p { margin-top: 8px; color: var(--muted); overflow-wrap: anywhere; }
 }
 
 @media (max-width: 860px) {
+  /* Keep focused fields and anchors clear of the sticky top bar. */
+  html { scroll-padding-top: 124px; }
   .app-shell { display: block; }
-  .sidebar { position: static; width: auto; padding: 12px 16px; overflow-y: visible; overscroll-behavior: auto; flex-flow: row wrap; align-items: center; justify-content: space-between; gap: 10px; }
-  .sidebar nav { order: 3; display: flex; width: 100%; overflow-x: auto; }
-  .sidebar nav a { width: auto; flex: none; padding: 7px 11px; }
+  .sidebar { position: sticky; top: 0; width: auto; padding: 10px 16px; overflow-y: visible; overscroll-behavior: auto; flex-flow: row wrap; align-items: center; justify-content: space-between; gap: 8px; box-shadow: 0 1px 0 rgba(0, 0, 0, .12); }
+  .sidebar nav { order: 3; display: flex; width: 100%; overflow-x: auto; scrollbar-width: none; }
+  .sidebar nav::-webkit-scrollbar { display: none; }
+  .sidebar nav a { width: auto; flex: none; padding: 6px 11px; }
+  .sidebar .link-button { padding: 6px 11px; }
   .sidebar-end { margin: 0; }
   .app-shell .site-footer { display: none; }
   .container { padding: 22px 16px 40px; }
@@ -331,8 +352,36 @@ dialog p { margin-top: 8px; color: var(--muted); overflow-wrap: anywhere; }
   .login-card { padding: 26px; }
 }
 
+/* Queue: one card per message instead of a table that is too wide to read. */
+@media (max-width: 640px) {
+  .queue-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  .queue-table, .queue-table tbody, .queue-table td { display: block; }
+  .queue-table tr { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 10px 18px; padding: 14px 16px; border-bottom: 1px solid var(--line); }
+  .queue-table tr:last-child { border-bottom: 0; }
+  .queue-table td { padding: 0; border: 0; }
+  .queue-table td[data-label="Sender and recipients"], .queue-table td[data-label="Actions"] { grid-column: 1 / -1; }
+  .queue-table td[data-label="Age"]::before, .queue-table td[data-label="Size"]::before { content: attr(data-label); display: block; color: var(--muted); font-size: .72rem; font-weight: 600; }
+  .queue-table .delay { max-width: none; }
+  .queue-actions button { flex: 1; }
+}
+
 @media (max-width: 520px) {
-  .overview-stats { grid-template-columns: 1fr; }
+  /* Sit the sign-in card high so it, and the keyboard, fit without scrolling. */
+  .centered-shell .container { align-self: start; padding: clamp(20px, 8dvh, 72px) 16px 24px; }
+  .centered-shell .site-footer { padding: 16px; }
+  .login-card { padding: 24px 22px; border-radius: 14px; box-shadow: var(--shadow-sm); }
+  .login-mark { width: 40px; height: 40px; margin-bottom: 16px; }
+  .overview-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .overview-stats > :last-child:nth-child(odd) { grid-column: 1 / -1; }
+  .metric-card { padding: 14px; }
+  .metric-card strong { font-size: 1.55rem; }
+  .sidebar nav .icon { display: none; }
+  /* The chart scales to about half size here: enlarge its text and drop the letterboxing. */
+  .activity-chart { min-height: 0; }
+  .chart-label { font-size: 19px; }
+  .config-save-bar { padding: 10px; }
+  .config-save-bar { gap: 8px; }
+  .config-save-bar > span { font-size: .78rem; }
   .health-banner { flex-wrap: wrap; }
   .card-heading { flex-direction: column; }
 }
