@@ -2,7 +2,7 @@
 
 This repository deploys a Postfix-to-Amazon-SES relay through Rancher
 Continuous Delivery (Fleet), together with a small local administration UI.
-The current application release is **0.18.0**.
+The current application release is **0.18.1**.
 The UI provides:
 
 1. A first-run configuration wizard and ongoing configuration editor.
@@ -37,7 +37,7 @@ external identity provider, analytics, or telemetry.
 - Metrics Service: `ClusterIP`, TCP/9154, inside the cluster only
 - Queue: 1 Gi persistent volume
 - Postfix image: `boky/postfix:5.1.0`, including native ARM64 support
-- Admin image: `ghcr.io/roach0816/smtp-admin:0.18.0`
+- Admin image: `ghcr.io/roach0816/smtp-admin:0.18.1`
 
 The pinned upstream Postfix chart is vendored at
 `deploy/smtp/charts/mail-5.1.0.tgz`. Rancher Fleet requires local Helm-chart
@@ -84,7 +84,7 @@ Pushing the `admin/` directory to `main` starts
 ARM64/AMD64 image to:
 
 ```text
-ghcr.io/roach0816/smtp-admin:0.18.0
+ghcr.io/roach0816/smtp-admin:0.18.1
 ```
 
 Before deploying, confirm the workflow completed and make the GHCR package
@@ -287,11 +287,8 @@ the root value. Run this before committing a release:
 ```
 
 The image workflow runs the same check and refuses to publish mismatched or
-malformed versions. Release `0.18.0` is a MINOR increment from `0.17.0`. The
-Dashboard's 24-hour chart is interactive, with per-hour tooltips, keyboard
-navigation, and a table view, and the SES cost card opens a 12-month history
-kept in the new `smtp-relay-ses-history` ConfigMap. The chart's RBAC Role gains
-access to that one ConfigMap.
+malformed versions. Release `0.18.1` is a FIX increment from `0.18.0`. The page behind an open
+dialog, such as the 12-month SES cost history, no longer scrolls.
 
 ### Releasing without a deployment gap
 

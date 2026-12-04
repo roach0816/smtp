@@ -353,6 +353,10 @@ td strong { font-weight: 600; overflow-wrap: anywhere; }
 /* Dialog and progress */
 dialog { width: min(440px, calc(100vw - 32px)); padding: 24px; border: 1px solid var(--line); border-radius: 16px; background: var(--surface); color: var(--text); box-shadow: var(--shadow-lg); }
 dialog::backdrop { background: rgba(8, 16, 12, .5); }
+/* While a modal is open the page behind it must not scroll. The gutter keeps
+   the layout from shifting when a classic scrollbar disappears. */
+html:has(dialog[open]:modal) { overflow: hidden; scrollbar-gutter: stable; }
+dialog { overscroll-behavior: contain; }
 dialog p { margin-top: 8px; color: var(--muted); overflow-wrap: anywhere; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 9px; margin-top: 22px; }
 .spinner { width: 34px; height: 34px; margin: 0 auto 20px; border: 3px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin .9s linear infinite; }
