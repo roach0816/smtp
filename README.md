@@ -2,7 +2,7 @@
 
 This repository deploys a Postfix-to-Amazon-SES relay through Rancher
 Continuous Delivery (Fleet), together with a small local administration UI.
-The current application release is **0.17.0**.
+The current application release is **0.18.0**.
 The UI provides:
 
 1. A first-run configuration wizard and ongoing configuration editor.
@@ -37,7 +37,7 @@ external identity provider, analytics, or telemetry.
 - Metrics Service: `ClusterIP`, TCP/9154, inside the cluster only
 - Queue: 1 Gi persistent volume
 - Postfix image: `boky/postfix:5.1.0`, including native ARM64 support
-- Admin image: `ghcr.io/roach0816/smtp-admin:0.17.0`
+- Admin image: `ghcr.io/roach0816/smtp-admin:0.18.0`
 
 The pinned upstream Postfix chart is vendored at
 `deploy/smtp/charts/mail-5.1.0.tgz`. Rancher Fleet requires local Helm-chart
@@ -63,6 +63,11 @@ rejected: Access denied`.
 | `smtp-admin-auth` | Salted PBKDF2-SHA256 administrator password hash |
 | `smtp-admin-tls` | Auto-generated self-signed keypair, or a cert-manager-managed keypair when enabled |
 
+The interface also keeps one ConfigMap, `smtp-relay-ses-history`, holding
+message and billed-recipient totals for each finished month (no addresses or
+other message details). It feeds the 12-month SES cost history and outlives the
+70-day mail logs. Deleting it only clears that history.
+
 The SMTP Secret is imported as Postfix environment variables when the pod
 starts. Saving configuration recreates the pod so Postfix receives the new
 values. Sessions are intentionally memory-only, so a restart signs the
@@ -79,7 +84,7 @@ Pushing the `admin/` directory to `main` starts
 ARM64/AMD64 image to:
 
 ```text
-ghcr.io/roach0816/smtp-admin:0.17.0
+ghcr.io/roach0816/smtp-admin:0.18.0
 ```
 
 Before deploying, confirm the workflow completed and make the GHCR package
@@ -282,10 +287,11 @@ the root value. Run this before committing a release:
 ```
 
 The image workflow runs the same check and refuses to publish mismatched or
-malformed versions. Release `0.17.0` is a MINOR increment from `0.16.0`. The
-admin interface is reworked for phones: a pinned top bar, a sign-in page that
-fits the screen, form fields that do not trigger iOS zoom, queue cards, larger
-touch targets, and Add to Home Screen support.
+malformed versions. Release `0.18.0` is a MINOR increment from `0.17.0`. The
+Dashboard's 24-hour chart is interactive, with per-hour tooltips, keyboard
+navigation, and a table view, and the SES cost card opens a 12-month history
+kept in the new `smtp-relay-ses-history` ConfigMap. The chart's RBAC Role gains
+access to that one ConfigMap.
 
 ### Releasing without a deployment gap
 
@@ -406,7 +412,9 @@ curl -s http://127.0.0.1:9154/metrics
 ## Operations
 
 The Dashboard refreshes on request and supports message-level queue management.
-It charts delivered messages and issue events across the rolling 24-hour window,
+It charts delivered messages and issue events per clock hour across the rolling
+24-hour window; hovering, tapping, or arrowing through the chart shows each
+hour's figures, and a table view lists them all. The dashboard
 shows current queue pressure, accepted/delivered/bounced/rejected activity,
 deferred attempts, p95 SES handoff delay, the last successful SES handoff, and a
 privacy-safe latest issue category. It also displays the live SMTP LoadBalancer
@@ -416,7 +424,11 @@ handoffs, based on [Amazon SES pricing](https://aws.amazon.com/ses/pricing/).
 It excludes free-tier allowances, credits, attachment-data charges, and data
 transfer, so it is not a replacement for the AWS bill. Delivered volume is
 compared with the immediately preceding 24 hours; estimated cost is compared
-with the same calendar point in the previous month. Certificate lifecycle details
+with the same calendar point in the previous month. **View 12-month history** on
+the cost card opens a monthly chart and table. Totals for finished months are
+saved to the `smtp-relay-ses-history` ConfigMap every six hours and whenever the
+Dashboard loads, so history builds up beyond the log retention; months from
+before the first save show as not tracked. Certificate lifecycle details
 and controls live on the dedicated Certificate page. The health banner applies
 the same default thresholds as the Zabbix template.
 

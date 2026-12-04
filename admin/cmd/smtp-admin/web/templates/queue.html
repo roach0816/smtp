@@ -26,7 +26,7 @@
     <article class="metric-card"><span>Queued now</span><strong>{{.QueueCount}}</strong><small>{{formatBytes .QueueBytes}} waiting</small></article>
     <article class="metric-card"><span>Deferred now</span><strong>{{.Deferred}}</strong><small>Messages awaiting another attempt</small></article>
     <article class="metric-card"><span>p95 SES handoff</span><strong>{{.MailStats.P95DeliveryDelay}}</strong><small>Successful recipient deliveries</small></article>
-    <article class="metric-card" title="Estimated from observed successful recipient handoffs at the us-east-1 list price of $0.10 per 1,000 recipients. Excludes free tier, credits, attachment data, and transfer charges."><span>Estimated SES cost · {{.MailStats.SESMonthLabel}}</span><strong>{{.MailStats.EstimatedSESCostMonth}}</strong><small>{{.MailStats.DeliveredMonth}} messages · {{.MailStats.SESRecipientsMonth}} billed recipients</small><div class="metric-comparison {{.MailStats.SESCostComparison.Class}}"><span class="metric-change">{{.MailStats.SESCostComparison.Change}}</span><span>{{.MailStats.SESCostComparison.Context}}</span></div></article>
+    <article class="metric-card" title="Estimated from observed successful recipient handoffs at the us-east-1 list price of $0.10 per 1,000 recipients. Excludes free tier, credits, attachment data, and transfer charges."><span>Estimated SES cost · {{.MailStats.SESMonthLabel}}</span><strong>{{.MailStats.EstimatedSESCostMonth}}</strong><small>{{.MailStats.DeliveredMonth}} messages · {{.MailStats.SESRecipientsMonth}} billed recipients</small><div class="metric-comparison {{.MailStats.SESCostComparison.Class}}"><span class="metric-change">{{.MailStats.SESCostComparison.Change}}</span><span>{{.MailStats.SESCostComparison.Context}}</span></div><button type="button" class="metric-link" data-dialog-open="ses-history-dialog" aria-haspopup="dialog">View 12-month history</button></article>
   </div>
 
   <div class="dashboard-main-grid">
@@ -35,27 +35,20 @@
         <div><h2>Last 24 hours</h2><p>Messages and issues by hour</p></div>
         <div class="chart-legend" aria-label="Chart legend"><span class="delivered">Delivered</span><span class="issues">Issues</span></div>
       </div>
-      <div class="activity-chart-wrap">
-        <svg class="activity-chart" viewBox="0 0 720 205" role="img" aria-labelledby="activity-chart-title activity-chart-desc">
-          <title id="activity-chart-title">Hourly relay activity for the last 24 hours</title>
-          <desc id="activity-chart-desc">Delivered messages and delivery issue events grouped by hour.</desc>
-          <line x1="32" y1="30" x2="710" y2="30" class="chart-grid"></line>
-          <text x="26" y="34" class="chart-label y">{{.ActivityChart.Maximum}}</text>
-          {{if .ActivityChart.Middle}}<line x1="32" y1="100" x2="710" y2="100" class="chart-grid"></line>
-          <text x="26" y="104" class="chart-label y">{{.ActivityChart.Middle}}</text>{{end}}
-          <line x1="32" y1="170" x2="710" y2="170" class="chart-axis"></line>
-          <text x="26" y="174" class="chart-label y">0</text>
-          {{range .ActivityChart.Buckets}}
-          <g>
-            <rect x="{{.X}}" y="{{.DeliveredY}}" width="8" height="{{.DeliveredH}}" rx="2" class="chart-delivered"><title>{{.Summary}}</title></rect>
-            <rect x="{{.IssuesX}}" y="{{.IssuesY}}" width="8" height="{{.IssuesH}}" rx="2" class="chart-issues"><title>{{.Summary}}</title></rect>
-            {{if .ShowLabel}}<text x="{{.X}}" y="194" class="chart-label">{{.Label}}</text>{{end}}
-          </g>
-          {{end}}
-        </svg>
+      <script type="application/json" id="activity-chart-data">{{.ActivityChart}}</script>
+      <div class="chart" data-chart-source="activity-chart-data" role="group" aria-roledescription="chart" aria-label="Delivered messages and issues per hour for the last 24 hours. Use the arrow keys to step through the hours.">
         {{if .ActivityChart.Empty}}<p class="chart-empty">No relay activity has been recorded in the last 24 hours.</p>{{end}}
       </div>
       <div class="chart-footer"><span>Issues combine deferred attempts, bounces, and rejected submissions.</span><span>Updated {{.MailStats.UpdatedAt}}</span></div>
+      <details class="chart-data">
+        <summary>View hourly figures</summary>
+        <div class="table-scroll">
+          <table class="compact-table">
+            <thead><tr><th scope="col">Hour</th><th scope="col" class="numeric">Delivered</th><th scope="col" class="numeric">Issues</th></tr></thead>
+            <tbody>{{range .ActivityTable}}<tr><th scope="row">{{.Hour}}</th><td class="numeric">{{.Delivered}}</td><td class="numeric">{{.Issues}}</td></tr>{{end}}</tbody>
+          </table>
+        </div>
+      </details>
     </article>
 
     <article class="card relay-health-card">
@@ -142,5 +135,39 @@
   </div>
   {{end}}
 </section>
+
+<dialog id="ses-history-dialog" class="chart-dialog" aria-labelledby="ses-history-title">
+  <div class="chart-dialog-body">
+    <div class="chart-dialog-header">
+      <div>
+        <h2 id="ses-history-title">Estimated SES cost</h2>
+        <p>Last 12 months at the us-east-1 list price of $0.10 per 1,000 recipients.</p>
+      </div>
+      <form method="dialog"><button class="icon-button" value="close" aria-label="Close">{{template "icon" "close"}}</button></form>
+    </div>
+    {{with .SESHistory}}
+    {{if .Error}}<div class="alert warning" role="status">{{template "icon" "alert"}}<span>{{.Error}}</span></div>{{end}}
+    <div class="history-summary">
+      <div><span>12-month total</span><strong>{{.Total}}</strong><small>{{.TotalLabel}}</small></div>
+      <div><span>Tracked since</span><strong>{{if .TrackedSince}}{{.TrackedSince}}{{else}}This month{{end}}</strong><small>Months before this have no data.</small></div>
+    </div>
+    <script type="application/json" id="ses-history-data">{{.Chart}}</script>
+    <div class="chart" data-chart-source="ses-history-data" role="group" aria-roledescription="chart" aria-label="Estimated SES cost per month for the last 12 months. Use the arrow keys to step through the months.">
+      {{if .Chart.Empty}}<p class="chart-empty">No SES handoffs have been recorded yet.</p>{{end}}
+    </div>
+    <p class="chart-key"><span class="hatch-swatch" aria-hidden="true"></span>Striped bars are the month to date or a month that was only partly tracked.</p>
+    <details class="chart-data">
+      <summary>View monthly figures</summary>
+      <div class="table-scroll">
+        <table class="compact-table">
+          <thead><tr><th scope="col">Month</th><th scope="col" class="numeric">Messages</th><th scope="col" class="numeric">Recipients</th><th scope="col" class="numeric">Estimated cost</th></tr></thead>
+          <tbody>{{range .Rows}}<tr><th scope="row">{{.Month}}{{if .Note}}<small>{{.Note}}</small>{{end}}</th><td class="numeric">{{.Messages}}</td><td class="numeric">{{.Recipients}}</td><td class="numeric">{{.Cost}}</td></tr>{{end}}</tbody>
+        </table>
+      </div>
+    </details>
+    <p class="history-footnote">Estimates exclude the free tier, credits, attachment data, and data transfer. Totals for finished months are saved in the <code>smtp-relay-ses-history</code> ConfigMap, so they outlive the 70-day mail logs.</p>
+    {{end}}
+  </div>
+</dialog>
 {{template "foot" .}}
 {{end}}

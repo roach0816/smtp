@@ -86,6 +86,7 @@ type app struct {
 	loginAttempts *attemptStore
 	monitor       *relayMonitor
 	metricsURL    string
+	sesHistory    *sesHistory
 }
 
 type smtpConfig struct {
@@ -126,7 +127,9 @@ type pageData struct {
 	Held                int
 	OldestQueued        string
 	MailStats           mailStatisticsView
-	ActivityChart       activityChartView
+	ActivityChart       chartData
+	ActivityTable       []activityTableRow
+	SESHistory          sesHistoryView
 	StatsError          string
 	SMTPHostname        string
 	SMTPAddress         string
@@ -227,6 +230,10 @@ type mailStatistics struct {
 	LastSuccessfulRelay        time.Time
 	LatestIssue                mailIssue
 	HourlyActivity             []mailActivityBucket
+	// MonthlyUsage holds SES handoffs per calendar month ("2006-01") for every
+	// month the retained logs reach, and LogsFrom is the oldest logged event.
+	MonthlyUsage map[string]monthUsage
+	LogsFrom     time.Time
 }
 
 type mailIssue struct {
@@ -273,25 +280,6 @@ type mailActivityBucket struct {
 	Issues    int
 }
 
-type activityChartView struct {
-	Buckets []activityChartBucketView
-	Maximum int
-	Middle  int
-	Empty   bool
-}
-
-type activityChartBucketView struct {
-	X          int
-	IssuesX    int
-	DeliveredY int
-	DeliveredH int
-	IssuesY    int
-	IssuesH    int
-	Label      string
-	ShowLabel  bool
-	Summary    string
-}
-
 func main() {
 	logger := log.New(os.Stdout, "smtp-admin: ", log.LstdFlags|log.LUTC)
 	kube, err := newInClusterKubeClient()
@@ -320,7 +308,9 @@ func main() {
 		setupCSRF:     setupCSRF,
 		sessions:      newSessionStore(),
 		loginAttempts: newAttemptStore(),
+		sesHistory:    newSESHistory(kube, sesHistoryConfigMap),
 	}
+	go a.recordSESHistoryPeriodically(logger)
 	staticFiles, err := fs.Sub(webFiles, "web/static")
 	if err != nil {
 		logger.Fatalf("load static files: %v", err)
@@ -743,7 +733,8 @@ func (a *app) queueGet(w http.ResponseWriter, r *http.Request) {
 		Held:          queueStats.Held,
 		OldestQueued:  queueStats.OldestMessage,
 		MailStats:     buildMailStatisticsView(now, statistics),
-		ActivityChart: buildActivityChartView(statistics.HourlyActivity),
+		ActivityChart: buildActivityChart(statistics.HourlyActivity, now),
+		ActivityTable: buildActivityTable(statistics.HourlyActivity, now),
 		SMTPAddress:   smtpAddress,
 		SMTPPort:      smtpPort,
 		Health:        buildRelayHealth(a.monitor.snapshot(r.Context())),
@@ -753,6 +744,14 @@ func (a *app) queueGet(w http.ResponseWriter, r *http.Request) {
 	}
 	if statsErr != nil {
 		data.StatsError = statsErr.Error()
+		data.SESHistory = buildSESHistoryView(now, nil, statistics)
+		data.SESHistory.Error = "SES cost history is unavailable while delivery statistics cannot be read."
+	} else {
+		history, historyErr := a.sesHistory.record(r.Context(), now, statistics)
+		data.SESHistory = buildSESHistoryView(now, history, statistics)
+		if historyErr != nil {
+			data.SESHistory.Error = "Recent months are shown from the logs, but the history could not be saved: " + historyErr.Error()
+		}
 	}
 	if endpointErr != nil {
 		data.EndpointError = endpointErr.Error()
@@ -1464,10 +1463,10 @@ func collectMailStatistics(now time.Time, paths ...string) (mailStatistics, erro
 	cutoff1h := now.Add(-time.Hour)
 	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
 	previousMonthStart, previousMonthEnd := previousMonthToDate(now)
-	earliest := previous24hStart
-	if previousMonthStart.Before(earliest) {
-		earliest = previousMonthStart
-	}
+	// Reach back far enough to fill the 12-month SES history from whatever the
+	// retained logs still cover.
+	earliest := monthStart.AddDate(0, -sesHistoryMonths, 0)
+	monthMessages := make(map[string]map[string]struct{})
 	accepted := make(map[string]struct{})
 	delivered24h := make(map[string]struct{})
 	deliveredPrevious24h := make(map[string]struct{})
@@ -1478,7 +1477,7 @@ func collectMailStatistics(now time.Time, paths ...string) (mailStatistics, erro
 	bounced := make(map[string]struct{})
 	issueTimes := make([]time.Time, 0)
 	deliveryDelays := make([]float64, 0)
-	statistics := mailStatistics{}
+	statistics := mailStatistics{MonthlyUsage: make(map[string]monthUsage)}
 	for _, path := range paths {
 		file, err := os.Open(path)
 		if errors.Is(err, os.ErrNotExist) {
@@ -1508,7 +1507,13 @@ func collectMailStatistics(now time.Time, paths ...string) (mailStatistics, erro
 				continue
 			}
 			timestamp, err := time.Parse(time.RFC3339Nano, line[:separator])
-			if err != nil || timestamp.Before(earliest) || timestamp.After(now) {
+			if err != nil || timestamp.After(now) {
+				continue
+			}
+			if statistics.LogsFrom.IsZero() || timestamp.Before(statistics.LogsFrom) {
+				statistics.LogsFrom = timestamp
+			}
+			if timestamp.Before(earliest) {
 				continue
 			}
 			within24h := !timestamp.Before(cutoff24h)
@@ -1523,6 +1528,16 @@ func collectMailStatistics(now time.Time, paths ...string) (mailStatistics, erro
 			if match := deliveryLogPattern.FindStringSubmatch(message); len(match) == 3 {
 				queueID := strings.ToUpper(match[1])
 				status := strings.ToLower(match[2])
+				if status == "sent" {
+					month := timestamp.In(now.Location()).Format(monthKeyLayout)
+					if monthMessages[month] == nil {
+						monthMessages[month] = make(map[string]struct{})
+					}
+					monthMessages[month][queueID] = struct{}{}
+					usage := statistics.MonthlyUsage[month]
+					usage.Recipients++
+					statistics.MonthlyUsage[month] = usage
+				}
 				if status == "sent" && withinMonth {
 					deliveredMonth[queueID] = struct{}{}
 					statistics.SESRecipientsMonth++
@@ -1597,6 +1612,11 @@ func collectMailStatistics(now time.Time, paths ...string) (mailStatistics, erro
 	statistics.P95DeliveryDelay = percentile95Duration(deliveryDelays)
 	statistics.DeliveryDelaySamples = len(deliveryDelays)
 	statistics.HourlyActivity = buildHourlyActivity(now, deliveredAt, issueTimes)
+	for month, messages := range monthMessages {
+		usage := statistics.MonthlyUsage[month]
+		usage.Messages = len(messages)
+		statistics.MonthlyUsage[month] = usage
+	}
 	return statistics, nil
 }
 
@@ -1632,18 +1652,21 @@ func discoverMailLogs(base string) []string {
 	return paths
 }
 
+// buildHourlyActivity groups the last 24 hours into clock-hour buckets. The
+// first bucket starts mid-hour at the window's edge and the last one is the
+// current, still-running hour, so the buckets add up to the 24-hour totals.
 func buildHourlyActivity(now time.Time, deliveredAt map[string]time.Time, issueTimes []time.Time) []mailActivityBucket {
-	start := now.Add(-24 * time.Hour)
-	buckets := make([]mailActivityBucket, 24)
+	currentHour := time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), 0, 0, 0, now.Location())
+	start := currentHour.Add(-24 * time.Hour)
+	buckets := make([]mailActivityBucket, 25)
 	for index := range buckets {
 		buckets[index].Start = start.Add(time.Duration(index) * time.Hour)
 	}
 	bucketIndex := func(timestamp time.Time) int {
-		index := int(timestamp.Sub(start) / time.Hour)
-		if index == len(buckets) && timestamp.Equal(now) {
-			return len(buckets) - 1
+		if timestamp.Before(start) {
+			return -1
 		}
-		return index
+		return int(timestamp.Sub(start) / time.Hour)
 	}
 	for _, timestamp := range deliveredAt {
 		if index := bucketIndex(timestamp); index >= 0 && index < len(buckets) {
@@ -1813,54 +1836,6 @@ func formatEstimatedSESCost(recipients int) string {
 		return fmt.Sprintf("$%.2f", cost)
 	}
 	return fmt.Sprintf("$%.4f", cost)
-}
-
-func buildActivityChartView(activity []mailActivityBucket) activityChartView {
-	view := activityChartView{Empty: true}
-	for _, bucket := range activity {
-		if bucket.Delivered > view.Maximum {
-			view.Maximum = bucket.Delivered
-		}
-		if bucket.Issues > view.Maximum {
-			view.Maximum = bucket.Issues
-		}
-	}
-	if view.Maximum == 0 {
-		view.Maximum = 1
-	} else {
-		view.Empty = false
-	}
-	// The midpoint gridline is labelled only when it is a whole number.
-	if view.Maximum%2 == 0 {
-		view.Middle = view.Maximum / 2
-	}
-	const baseline, chartHeight = 170, 140
-	barHeight := func(value int) int {
-		if value == 0 {
-			return 0
-		}
-		height := int(math.Round(float64(value) / float64(view.Maximum) * chartHeight))
-		if height < 3 {
-			return 3
-		}
-		return height
-	}
-	for index, bucket := range activity {
-		deliveredHeight := barHeight(bucket.Delivered)
-		issuesHeight := barHeight(bucket.Issues)
-		view.Buckets = append(view.Buckets, activityChartBucketView{
-			X:          36 + index*28,
-			IssuesX:    46 + index*28,
-			DeliveredY: baseline - deliveredHeight,
-			DeliveredH: deliveredHeight,
-			IssuesY:    baseline - issuesHeight,
-			IssuesH:    issuesHeight,
-			Label:      bucket.Start.Local().Format("3 PM"),
-			ShowLabel:  index%4 == 0 || index == len(activity)-1,
-			Summary:    fmt.Sprintf("%s: %d delivered, %d issues", bucket.Start.Local().Format("Jan 2, 3 PM"), bucket.Delivered, bucket.Issues),
-		})
-	}
-	return view
 }
 
 func formatDashboardTime(value time.Time) string {

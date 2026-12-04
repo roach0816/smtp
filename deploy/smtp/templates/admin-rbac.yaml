@@ -26,6 +26,16 @@ rules:
     resourceNames:
       - {{ .Values.global.smtpAdmin.tlsSecret | quote }}
     verbs: ["delete"]
+  # Monthly SES cost totals outlive the 70-day mail logs in one ConfigMap the
+  # app creates itself. As with Secrets, create cannot be restricted by name;
+  # reads and updates are limited to that ConfigMap.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["smtp-relay-ses-history"]
+    verbs: ["get", "update"]
   # Deleting the StatefulSet's only pod is the smallest reliable way to reload
   # environment variables after the wizard changes its Secret.
   - apiGroups: [""]

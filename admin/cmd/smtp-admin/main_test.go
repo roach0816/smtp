@@ -248,8 +248,8 @@ func TestCollectMailStatistics(t *testing.T) {
 	if got.LatestIssue.Category != "Upstream authentication failure" || !got.LatestIssue.OccurredAt.Equal(now.Add(-5*time.Minute)) {
 		t.Fatalf("latest issue = %#v", got.LatestIssue)
 	}
-	if len(got.HourlyActivity) != 24 {
-		t.Fatalf("hourly activity buckets = %d, want 24", len(got.HourlyActivity))
+	if len(got.HourlyActivity) != 25 {
+		t.Fatalf("hourly activity buckets = %d, want 25", len(got.HourlyActivity))
 	}
 	var delivered, issues int
 	for _, bucket := range got.HourlyActivity {
@@ -258,6 +258,9 @@ func TestCollectMailStatistics(t *testing.T) {
 	}
 	if delivered != 4 || issues != 6 {
 		t.Fatalf("hourly activity totals = %d delivered, %d issues", delivered, issues)
+	}
+	if usage := got.MonthlyUsage["2026-07"]; usage.Messages != 5 || usage.Recipients != 6 || !got.LogsFrom.Equal(now.Add(-25*time.Hour)) {
+		t.Fatalf("monthly usage = %#v, logs from %s", got.MonthlyUsage, got.LogsFrom)
 	}
 }
 
@@ -425,7 +428,7 @@ func TestMissingMailLogsProduceEmptyStatistics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if statistics.Accepted24h != 0 || statistics.Delivered24h != 0 || len(statistics.HourlyActivity) != 24 {
+	if statistics.Accepted24h != 0 || statistics.Delivered24h != 0 || len(statistics.HourlyActivity) != 25 || !statistics.LogsFrom.IsZero() {
 		t.Fatalf("missing logs produced unexpected statistics: %#v", statistics)
 	}
 	view := buildMailStatisticsView(now, statistics)
@@ -434,21 +437,170 @@ func TestMissingMailLogsProduceEmptyStatistics(t *testing.T) {
 	}
 }
 
-func TestActivityChartView(t *testing.T) {
-	now := time.Date(2026, time.July, 21, 15, 0, 0, 0, time.UTC)
+func TestActivityChart(t *testing.T) {
+	now := time.Date(2026, time.July, 21, 15, 20, 0, 0, time.UTC)
 	activity := buildHourlyActivity(now,
-		map[string]time.Time{"A": now.Add(-23*time.Hour - 59*time.Minute), "B": now},
+		map[string]time.Time{"A": now.Add(-23*time.Hour - 59*time.Minute), "B": now, "C": now.Add(-25 * time.Hour)},
 		[]time.Time{now.Add(-2 * time.Hour), now.Add(-2 * time.Hour)},
 	)
-	view := buildActivityChartView(activity)
-	if view.Empty || view.Maximum != 2 || len(view.Buckets) != 24 {
-		t.Fatalf("activity chart view = %#v", view)
+	if len(activity) != 25 || !activity[0].Start.Equal(time.Date(2026, time.July, 20, 15, 0, 0, 0, time.UTC)) {
+		t.Fatalf("buckets should start on the clock hour 24 hours back: %#v", activity[0])
 	}
-	if view.Buckets[0].DeliveredH == 0 || view.Buckets[23].DeliveredH == 0 || view.Buckets[22].IssuesH != 140 {
-		t.Fatalf("unexpected chart geometry: first=%#v current=%#v issue=%#v", view.Buckets[0], view.Buckets[23], view.Buckets[22])
+	if activity[0].Delivered != 1 || activity[24].Delivered != 1 || activity[22].Issues != 2 {
+		t.Fatalf("unexpected bucket counts: first=%#v current=%#v issue=%#v", activity[0], activity[24], activity[22])
 	}
-	if empty := buildActivityChartView(make([]mailActivityBucket, 24)); !empty.Empty || empty.Maximum != 1 {
+	chart := buildActivityChart(activity, now)
+	if chart.Empty || len(chart.Points) != 25 || len(chart.Series) != 2 {
+		t.Fatalf("activity chart = %#v", chart)
+	}
+	first, current := chart.Points[0], chart.Points[24]
+	if first.Title != "Jul 20, 3:20 PM – 4 PM" || first.Partial || first.Note == "" {
+		t.Fatalf("first point should be trimmed to the window: %#v", first)
+	}
+	if current.Title != "Jul 21, 3 PM – now" || !current.Partial || current.Axis != "3 PM" || current.Display[0] != "1" {
+		t.Fatalf("current hour point = %#v", current)
+	}
+	if empty := buildActivityChart(make([]mailActivityBucket, 25), now); !empty.Empty {
 		t.Fatalf("empty activity chart = %#v", empty)
+	}
+	if table := buildActivityTable(activity, now); len(table) != 25 || table[0].Hour != "Jul 21, 3 PM" {
+		t.Fatalf("activity table should list the newest hour first: %#v", table[0])
+	}
+}
+
+func TestMergeSESHistory(t *testing.T) {
+	location := time.FixedZone("EST", -5*60*60)
+	now := time.Date(2026, time.December, 4, 10, 0, 0, 0, location)
+	logsFrom := time.Date(2026, time.September, 20, 8, 0, 0, 0, location)
+	observed := map[string]monthUsage{"2026-09": {Messages: 3, Recipients: 4}, "2026-10": {Messages: 10, Recipients: 12}, "2026-12": {Messages: 1, Recipients: 1}}
+	stored := map[string]sesMonthRecord{"2024-01": {Messages: 1, Recipients: 1, Complete: true}}
+	if !mergeSESHistory(stored, now, observed, logsFrom) {
+		t.Fatal("first merge should change the history")
+	}
+	if _, ok := stored["2024-01"]; ok {
+		t.Fatal("months older than the retention window were not pruned")
+	}
+	if got := stored["2026-09"]; got.Complete || got.From != "2026-09-20" || got.Recipients != 4 {
+		t.Fatalf("partly logged month = %#v", got)
+	}
+	if got := stored["2026-10"]; !got.Complete || got.Recipients != 12 {
+		t.Fatalf("fully logged month = %#v", got)
+	}
+	if got, ok := stored["2026-11"]; !ok || !got.Complete || got.Recipients != 0 {
+		t.Fatalf("a fully logged quiet month should be stored as zero: %#v", got)
+	}
+	if _, ok := stored["2026-12"]; ok || len(stored) != 3 {
+		t.Fatalf("only finished months should be stored: %#v", stored)
+	}
+	if mergeSESHistory(stored, now, observed, logsFrom) {
+		t.Fatal("merging the same observation again should not change anything")
+	}
+
+	// Rotation drops early October: the complete October total must survive.
+	later := time.Date(2027, time.January, 2, 10, 0, 0, 0, location)
+	mergeSESHistory(stored, later, map[string]monthUsage{"2026-10": {Messages: 2, Recipients: 2}}, time.Date(2026, time.October, 25, 0, 0, 0, 0, location))
+	if got := stored["2026-10"]; got.Recipients != 12 || !got.Complete {
+		t.Fatalf("complete month was overwritten by a partial view: %#v", got)
+	}
+	if got := stored["2026-09"]; got.Recipients != 4 {
+		t.Fatalf("partial month shrank after rotation: %#v", got)
+	}
+	if mergeSESHistory(map[string]sesMonthRecord{}, now, observed, time.Time{}) {
+		t.Fatal("no logs should never write history")
+	}
+}
+
+func TestSESHistoryIsStoredInConfigMap(t *testing.T) {
+	var stored *configMapResource
+	failReads := true
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		respond := func(status int, value any) (*http.Response, error) {
+			var body bytes.Buffer
+			if value != nil {
+				_ = json.NewEncoder(&body).Encode(value)
+			}
+			return &http.Response{StatusCode: status, Status: http.StatusText(status), Body: io.NopCloser(&body), Header: make(http.Header)}, nil
+		}
+		path := "/api/v1/namespaces/smtp/configmaps"
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == path+"/"+sesHistoryConfigMap:
+			if failReads {
+				return respond(http.StatusForbidden, map[string]string{"message": "forbidden"})
+			}
+			if stored == nil {
+				return respond(http.StatusNotFound, nil)
+			}
+			return respond(http.StatusOK, stored)
+		case r.Method == http.MethodPost && r.URL.Path == path, r.Method == http.MethodPut && r.URL.Path == path+"/"+sesHistoryConfigMap:
+			var resource configMapResource
+			if err := json.NewDecoder(r.Body).Decode(&resource); err != nil {
+				t.Fatal(err)
+			}
+			if r.Method == http.MethodPut && resource.Metadata.ResourceVersion != "1" {
+				t.Fatalf("update did not carry the resource version: %#v", resource.Metadata)
+			}
+			resource.Metadata.ResourceVersion = "1"
+			stored = &resource
+			return respond(http.StatusOK, resource)
+		}
+		t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+		return nil, nil
+	})}
+	kube := &kubeClient{baseURL: "https://kubernetes.test", namespace: "smtp", token: "test-token", client: client}
+	history := newSESHistory(kube, sesHistoryConfigMap)
+	location := time.FixedZone("EST", -5*60*60)
+	now := time.Date(2026, time.December, 4, 10, 0, 0, 0, location)
+	statistics := mailStatistics{MonthlyUsage: map[string]monthUsage{"2026-11": {Messages: 7, Recipients: 9}}, LogsFrom: time.Date(2026, time.October, 1, 0, 0, 0, 0, location)}
+
+	months, err := history.record(context.Background(), now, statistics)
+	if err == nil || stored != nil || months["2026-11"].Recipients != 9 {
+		t.Fatalf("an unreadable history must be shown but never overwritten: err=%v stored=%v months=%#v", err, stored, months)
+	}
+	failReads = false
+	if _, err := history.record(context.Background(), now, statistics); err != nil || stored == nil {
+		t.Fatalf("history was not created: %v", err)
+	}
+	if !strings.Contains(stored.Data[sesHistoryKey], `"2026-11":{"messages":7,"recipients":9,"complete":true}`) {
+		t.Fatalf("stored history = %s", stored.Data[sesHistoryKey])
+	}
+	statistics.MonthlyUsage["2026-11"] = monthUsage{Messages: 8, Recipients: 10}
+	history = newSESHistory(kube, sesHistoryConfigMap)
+	months, err = history.record(context.Background(), now, statistics)
+	if err != nil || months["2026-11"].Recipients != 10 || months["2026-10"].Complete != true {
+		t.Fatalf("reloaded history = %#v, %v", months, err)
+	}
+}
+
+func TestBuildSESHistoryView(t *testing.T) {
+	location := time.FixedZone("EST", -5*60*60)
+	now := time.Date(2026, time.December, 4, 10, 0, 0, 0, location)
+	months := map[string]sesMonthRecord{
+		"2026-09": {Messages: 3, Recipients: 4, From: "2026-09-20"},
+		"2026-10": {Messages: 800, Recipients: 1000, Complete: true},
+		"2026-11": {Messages: 9, Recipients: 9, Complete: true},
+	}
+	view := buildSESHistoryView(now, months, mailStatistics{DeliveredMonth: 2, SESRecipientsMonth: 2, LogsFrom: time.Date(2026, time.September, 20, 0, 0, 0, 0, location)})
+	if len(view.Chart.Points) != 12 || view.Chart.Empty || view.Chart.Format != "usd" {
+		t.Fatalf("history chart = %#v", view.Chart)
+	}
+	first, september, october, current := view.Chart.Points[0], view.Chart.Points[8], view.Chart.Points[9], view.Chart.Points[11]
+	if first.Axis != "Jan" || !first.Missing || first.Display[0] != "No data" {
+		t.Fatalf("untracked month = %#v", first)
+	}
+	if !september.Partial || september.Note != "Partial month, from Sep 20" {
+		t.Fatalf("partial month = %#v", september)
+	}
+	if october.Display[0] != "$0.10" || october.Details[0] != "800 messages" || october.Details[1] != "1,000 billed recipients" {
+		t.Fatalf("complete month = %#v", october)
+	}
+	if !current.Partial || current.Note != "Month to date" || current.Display[0] != "$0.0002" {
+		t.Fatalf("current month = %#v", current)
+	}
+	if view.Total != "$0.10" || view.TotalLabel != "1,015 billed recipients across 4 tracked months" || view.TrackedSince != "September 20, 2026" {
+		t.Fatalf("history totals = %#v", view)
+	}
+	if len(view.Rows) != 12 || view.Rows[0].Month != "December 2026" || view.Rows[11].Cost != "—" {
+		t.Fatalf("history rows should be newest first: %#v", view.Rows)
 	}
 }
 
@@ -502,7 +654,7 @@ func TestSummarizeQueue(t *testing.T) {
 
 func TestTemplatesRender(t *testing.T) {
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.17.0-test" },
+		"appVersion":    func() string { return "0.18.0-test" },
 		"formatTime":    func(int64) string { return "now" },
 		"formatBytes":   formatBytes,
 		"formatAge":     func(int64) string { return "20m" },
@@ -532,7 +684,7 @@ func TestTemplatesRender(t *testing.T) {
 
 func TestDashboardConfigurationAndCertificatePresentation(t *testing.T) {
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.17.0-test" },
+		"appVersion":    func() string { return "0.18.0-test" },
 		"formatTime":    func(int64) string { return "now" },
 		"formatBytes":   formatBytes,
 		"formatAge":     func(int64) string { return "20m" },
@@ -552,8 +704,8 @@ func TestDashboardConfigurationAndCertificatePresentation(t *testing.T) {
 		return output.String()
 	}
 
-	dashboard := render("queue", pageData{Title: "Dashboard", ActivityChart: buildActivityChartView(make([]mailActivityBucket, 24)), MailStats: mailStatisticsView{Delivered24h: 12, DeliveredComparison: metricComparisonView{Change: "↑ 20.0%", Context: "Previous 24h: 10", Class: "trend-up"}, SESMonthLabel: "July", DeliveredMonth: 42, SESRecipientsMonth: 47, EstimatedSESCostMonth: "$0.0047", SESCostComparison: metricComparisonView{Change: "↓ 10.0%", Context: "Same point in June: $0.0052", Class: "trend-down"}}})
-	if !strings.Contains(dashboard, "Last 24 hours") || !strings.Contains(dashboard, `class="activity-chart"`) || !strings.Contains(dashboard, "Queue information") {
+	dashboard := render("queue", pageData{Title: "Dashboard", ActivityChart: buildActivityChart(make([]mailActivityBucket, 25), time.Now()), MailStats: mailStatisticsView{Delivered24h: 12, DeliveredComparison: metricComparisonView{Change: "↑ 20.0%", Context: "Previous 24h: 10", Class: "trend-up"}, SESMonthLabel: "July", DeliveredMonth: 42, SESRecipientsMonth: 47, EstimatedSESCostMonth: "$0.0047", SESCostComparison: metricComparisonView{Change: "↓ 10.0%", Context: "Same point in June: $0.0052", Class: "trend-down"}}})
+	if !strings.Contains(dashboard, "Last 24 hours") || !strings.Contains(dashboard, `data-chart-source="activity-chart-data"`) || !strings.Contains(dashboard, `id="ses-history-dialog"`) || !strings.Contains(dashboard, `<script type="application/json" id="activity-chart-data">{"format":"count"`) || !strings.Contains(dashboard, "Queue information") {
 		t.Fatal("dashboard omitted the chart or queue information layout")
 	}
 	if strings.Contains(dashboard, "HTTPS certificate") || strings.Contains(dashboard, "Certificate status is unavailable") {
@@ -565,7 +717,7 @@ func TestDashboardConfigurationAndCertificatePresentation(t *testing.T) {
 	if !strings.Contains(dashboard, "Previous 24h: 10") || !strings.Contains(dashboard, "Same point in June: $0.0052") || !strings.Contains(dashboard, "trend-down") {
 		t.Fatal("dashboard omitted period comparisons")
 	}
-	if strings.Contains(dashboard, "no telemetry or external assets") || !strings.Contains(dashboard, "SMTP Relay 0.17.0-test</footer>") {
+	if strings.Contains(dashboard, "no telemetry or external assets") || !strings.Contains(dashboard, "SMTP Relay 0.18.0-test</footer>") {
 		t.Fatal("footer was not simplified")
 	}
 
@@ -939,7 +1091,7 @@ func TestWriteUIPreview(t *testing.T) {
 		t.Skip("SMTP_ADMIN_PREVIEW_DIR is not set")
 	}
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.17.0-preview" },
+		"appVersion":    func() string { return "0.18.0-preview" },
 		"formatTime":    func(int64) string { return "2026-07-21 09:45 EDT" },
 		"formatBytes":   formatBytes,
 		"formatAge":     func(int64) string { return "20m" },
@@ -959,6 +1111,18 @@ func TestWriteUIPreview(t *testing.T) {
 		&orderResource{Status: orderStatus{State: "valid"}},
 		nil,
 	)
+	previewNow := time.Date(2026, time.July, 21, 9, 45, 0, 0, time.Local)
+	previewDelivered := []int{0, 0, 1, 0, 0, 0, 0, 2, 4, 6, 3, 5, 7, 2, 4, 9, 6, 8, 5, 3, 2, 1, 0, 1, 2}
+	previewIssues := map[int]int{8: 1, 12: 2, 15: 1}
+	previewActivity := make([]mailActivityBucket, len(previewDelivered))
+	for index, delivered := range previewDelivered {
+		previewActivity[index] = mailActivityBucket{Start: time.Date(2026, time.July, 20, 9, 0, 0, 0, time.Local).Add(time.Duration(index) * time.Hour), Delivered: delivered, Issues: previewIssues[index]}
+	}
+	previewHistory := map[string]sesMonthRecord{}
+	for offset, recipients := range []int{512, 640, 590, 701, 655, 820, 760, 905, 870, 1040, 888} {
+		month := time.Date(2026, time.July, 1, 0, 0, 0, 0, time.Local).AddDate(0, offset-11, 0).Format(monthKeyLayout)
+		previewHistory[month] = sesMonthRecord{Messages: recipients * 9 / 10, Recipients: recipients, Complete: offset > 0, From: map[bool]string{true: "2025-08-12"}[offset == 0]}
+	}
 	previews := map[string]struct {
 		name string
 		data pageData
@@ -986,17 +1150,12 @@ func TestWriteUIPreview(t *testing.T) {
 		}},
 		"queue.html": {name: "queue", data: pageData{
 			Title: "Dashboard", CSRF: "preview", Authenticated: true, QueueCount: 2, QueueBytes: 14336, Deferred: 1, Held: 0, OldestQueued: "20m 0s",
-			MailStats: mailStatisticsView{Accepted24h: 31, Delivered1h: 6, Delivered24h: 27, DeliveredComparison: metricComparisonView{Change: "↑ 17.4%", Context: "Previous 24h: 23", Class: "trend-up"}, Bounced24h: 1, Rejected24h: 2, DeferredAttempts24h: 3, P95DeliveryDelay: "1.8 s", DeliveredMonth: 743, SESRecipientsMonth: 816, SESMonthLabel: "July", EstimatedSESCostMonth: "$0.0816", SESCostComparison: metricComparisonView{Change: "↓ 8.1%", Context: "Same point in June: $0.0888", Class: "trend-down"}, LastSuccessfulRelay: "2026-07-21 09:44:12 EDT", LatestIssueCategory: "Upstream connection failure", LatestIssueTime: "2026-07-21 08:52:03 EDT", UpdatedAt: "2026-07-21 09:45:00 EDT"},
-			ActivityChart: buildActivityChartView([]mailActivityBucket{
-				{Start: time.Date(2026, 7, 20, 10, 0, 0, 0, time.Local), Delivered: 1}, {Start: time.Date(2026, 7, 20, 11, 0, 0, 0, time.Local), Delivered: 3},
-				{Start: time.Date(2026, 7, 20, 12, 0, 0, 0, time.Local), Delivered: 7, Issues: 1}, {Start: time.Date(2026, 7, 20, 13, 0, 0, 0, time.Local), Delivered: 2},
-				{Start: time.Date(2026, 7, 20, 14, 0, 0, 0, time.Local), Delivered: 5}, {Start: time.Date(2026, 7, 20, 15, 0, 0, 0, time.Local), Delivered: 4, Issues: 2},
-				{Start: time.Date(2026, 7, 20, 16, 0, 0, 0, time.Local), Delivered: 8}, {Start: time.Date(2026, 7, 20, 17, 0, 0, 0, time.Local), Delivered: 6},
-				{Start: time.Date(2026, 7, 20, 18, 0, 0, 0, time.Local), Delivered: 9}, {Start: time.Date(2026, 7, 20, 19, 0, 0, 0, time.Local), Delivered: 3, Issues: 1},
-				{Start: time.Date(2026, 7, 20, 20, 0, 0, 0, time.Local), Delivered: 2}, {Start: time.Date(2026, 7, 20, 21, 0, 0, 0, time.Local), Delivered: 1},
-			}),
-			Health:       buildRelayHealth(healthySnapshot(time.Now())),
-			SMTPHostname: "smtp.roach3s.com", SMTPAddress: "10.10.0.33", SMTPPort: 25,
+			MailStats:     mailStatisticsView{Accepted24h: 31, Delivered1h: 6, Delivered24h: 27, DeliveredComparison: metricComparisonView{Change: "↑ 17.4%", Context: "Previous 24h: 23", Class: "trend-up"}, Bounced24h: 1, Rejected24h: 2, DeferredAttempts24h: 3, P95DeliveryDelay: "1.8 s", DeliveredMonth: 743, SESRecipientsMonth: 816, SESMonthLabel: "July", EstimatedSESCostMonth: "$0.0816", SESCostComparison: metricComparisonView{Change: "↓ 8.1%", Context: "Same point in June: $0.0888", Class: "trend-down"}, LastSuccessfulRelay: "2026-07-21 09:44:12 EDT", LatestIssueCategory: "Upstream connection failure", LatestIssueTime: "2026-07-21 08:52:03 EDT", UpdatedAt: "2026-07-21 09:45:00 EDT"},
+			ActivityChart: buildActivityChart(previewActivity, previewNow),
+			ActivityTable: buildActivityTable(previewActivity, previewNow),
+			SESHistory:    buildSESHistoryView(previewNow, previewHistory, mailStatistics{DeliveredMonth: 743, SESRecipientsMonth: 816, LogsFrom: previewNow.AddDate(-1, 0, 0)}),
+			Health:        buildRelayHealth(healthySnapshot(time.Now())),
+			SMTPHostname:  "smtp.roach3s.com", SMTPAddress: "10.10.0.33", SMTPPort: 25,
 			Queue: []queueMessage{
 				{QueueName: "active", QueueID: "A31F42C900", ArrivalTime: time.Now().Unix(), MessageSize: 4096, Sender: "alerts@roach3s.com", Recipients: []queueRecipient{{Address: "admin@example.com"}}},
 				{QueueName: "deferred", QueueID: "B84719D122", ArrivalTime: time.Now().Add(-20 * time.Minute).Unix(), MessageSize: 10240, Sender: "system@colinroach.com", Recipients: []queueRecipient{{Address: "recipient@example.net", DelayReason: "Connection timed out while contacting the upstream relay."}}},
