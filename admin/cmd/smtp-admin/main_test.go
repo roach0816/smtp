@@ -654,7 +654,7 @@ func TestSummarizeQueue(t *testing.T) {
 
 func TestTemplatesRender(t *testing.T) {
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.18.1-test" },
+		"appVersion":    func() string { return "0.19.0-test" },
 		"formatTime":    func(int64) string { return "now" },
 		"formatBytes":   formatBytes,
 		"formatAge":     func(int64) string { return "20m" },
@@ -665,7 +665,7 @@ func TestTemplatesRender(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"setup", "login", "config", "certificate", "queue", "monitoring", "restarting", "error"} {
+	for _, name := range []string{"setup", "login", "config", "certificate", "queue", "monitoring", "restarting", "error", "security", "continue"} {
 		var output bytes.Buffer
 		if err := templates.ExecuteTemplate(&output, name, pageData{Title: name, Config: defaultConfig()}); err != nil {
 			t.Fatalf("render %s: %v", name, err)
@@ -684,7 +684,7 @@ func TestTemplatesRender(t *testing.T) {
 
 func TestDashboardConfigurationAndCertificatePresentation(t *testing.T) {
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.18.1-test" },
+		"appVersion":    func() string { return "0.19.0-test" },
 		"formatTime":    func(int64) string { return "now" },
 		"formatBytes":   formatBytes,
 		"formatAge":     func(int64) string { return "20m" },
@@ -717,7 +717,7 @@ func TestDashboardConfigurationAndCertificatePresentation(t *testing.T) {
 	if !strings.Contains(dashboard, "Previous 24h: 10") || !strings.Contains(dashboard, "Same point in June: $0.0052") || !strings.Contains(dashboard, "trend-down") {
 		t.Fatal("dashboard omitted period comparisons")
 	}
-	if strings.Contains(dashboard, "no telemetry or external assets") || !strings.Contains(dashboard, "SMTP Relay 0.18.1-test</footer>") {
+	if strings.Contains(dashboard, "no telemetry or external assets") || !strings.Contains(dashboard, "SMTP Relay 0.19.0-test</footer>") {
 		t.Fatal("footer was not simplified")
 	}
 
@@ -1091,7 +1091,7 @@ func TestWriteUIPreview(t *testing.T) {
 		t.Skip("SMTP_ADMIN_PREVIEW_DIR is not set")
 	}
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.18.1-preview" },
+		"appVersion":    func() string { return "0.19.0-preview" },
 		"formatTime":    func(int64) string { return "2026-07-21 09:45 EDT" },
 		"formatBytes":   formatBytes,
 		"formatAge":     func(int64) string { return "20m" },
@@ -1127,8 +1127,14 @@ func TestWriteUIPreview(t *testing.T) {
 		name string
 		data pageData
 	}{
-		"index.html": {name: "setup", data: pageData{Title: "First-run setup", CSRF: "preview", Config: defaultConfig()}},
-		"login.html": {name: "login", data: pageData{Title: "Sign in"}},
+		"index.html":     {name: "setup", data: pageData{Title: "First-run setup", CSRF: "preview", Config: defaultConfig()}},
+		"login.html":     {name: "login", data: pageData{Title: "Sign in"}},
+		"login-sso.html": {name: "login", data: pageData{Title: "Sign in", SSO: ssoView{Enabled: true, Name: "authentik"}}},
+		"security.html": {name: "security", data: pageData{Title: "Security", CSRF: "preview", Authenticated: true, Viewer: identity{Method: authMethodOIDC, Username: "colin", Provider: "authentik"},
+			Security: securityView{OIDC: oidcSettings{Enabled: true, DisplayName: "authentik", Issuer: "https://auth.roach3s.com/application/o/smtp-relay/", ClientID: "smtp-relay", HasSecret: true, Scopes: defaultOIDCScopes, UsernameClaim: defaultUsernameClaim, GroupsClaim: defaultGroupsClaim, AdminGroups: "SMTP Admins", PublicURL: "https://smtp.roach3s.com"},
+				Check: oidcCheck{Ran: true, OK: true, Issuer: "https://auth.roach3s.com/application/o/smtp-relay/", Metadata: providerMetadata{AuthorizationEndpoint: "https://auth.roach3s.com/application/o/authorize/", TokenEndpoint: "https://auth.roach3s.com/application/o/token/", EndSessionEndpoint: "https://auth.roach3s.com/application/o/smtp-relay/end-session/", SigningAlgorithms: []string{"RS256"}}}}}},
+		"security-local.html": {name: "security", data: pageData{Title: "Security", CSRF: "preview", Authenticated: true, Viewer: localIdentity(),
+			Security: securityView{LocalSession: true, OIDC: oidcSettings{Scopes: defaultOIDCScopes, UsernameClaim: defaultUsernameClaim, GroupsClaim: defaultGroupsClaim, PublicURL: "https://smtp.roach3s.com"}}}},
 		"config.html": {name: "config", data: pageData{Title: "Configuration", CSRF: "preview", Config: func() smtpConfig {
 			config := defaultConfig()
 			config.MessageSizeLimit = "26214400"

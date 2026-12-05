@@ -1,0 +1,167 @@
+{{define "security"}}
+{{template "head" .}}
+<section class="security-page">
+  <div class="title-row">
+    <div>
+      <h1>Security</h1>
+      <p class="lede">Choose how administrators sign in. The local <code>admin</code> account always works, so you can still get in when the identity provider is down.</p>
+    </div>
+  </div>
+  {{template "alerts" .}}
+
+  <div class="config-grid">
+    <form method="post" action="/security/password" class="card config-card">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <fieldset class="plain-fieldset">
+        <legend>Local administrator</legend>
+        <p class="config-description">The recovery account. It can't be turned off.</p>
+        <dl class="definition-list compact">
+          <div><dt>Username</dt><dd><code>admin</code></dd></div>
+          <div><dt>Status</dt><dd><span class="status-pill status-ready">Always enabled</span></dd></div>
+        </dl>
+        {{if .Security.LocalSession}}
+        <label><span class="field-label">Current password</span>
+          <input type="password" name="current_password" required autocomplete="current-password">
+        </label>
+        {{else}}
+        <p class="form-note">You signed in through {{.Viewer.Provider}}, so you can set a new password without the current one. Use this if the recovery password is lost.</p>
+        {{end}}
+        <div class="grid two">
+          <label><span class="field-label">New password</span>
+            <input type="password" name="new_password" minlength="12" maxlength="256" required autocomplete="new-password">
+          </label>
+          <label><span class="field-label">Confirm new password</span>
+            <input type="password" name="new_password_confirm" minlength="12" maxlength="256" required autocomplete="new-password">
+          </label>
+        </div>
+        <p class="form-note">At least 12 characters. Saving signs out other sessions that used the old password.</p>
+        <div class="card-actions"><button type="submit">Change password</button></div>
+      </fieldset>
+    </form>
+
+    <section class="card config-card" aria-labelledby="sso-status-heading">
+      <div class="card-heading">
+        <div>
+          <h2 id="sso-status-heading">Single sign-on</h2>
+          <p>OpenID Connect, with authentik, Keycloak, Microsoft Entra ID, Google, Okta, or another provider.</p>
+        </div>
+        {{if .Security.OIDC.Enabled}}<span class="status-pill status-ready">On</span>{{else}}<span class="status-pill status-neutral">Off</span>{{end}}
+      </div>
+      <dl class="definition-list compact">
+        <div><dt>Sign-in button</dt><dd>{{if .Security.OIDC.Enabled}}Sign in with {{.Security.OIDC.Name}}{{else}}Not shown{{end}}</dd></div>
+        <div><dt>Redirect URI to register</dt><dd><code class="selectable">{{.Security.OIDC.CallbackURL}}</code></dd></div>
+        <div><dt>Administrators</dt><dd>{{with .Security.OIDC.AdminUserList}}{{len .}} user{{if ne (len .) 1}}s{{end}}{{else}}No users{{end}} · {{with .Security.OIDC.AdminGroupList}}{{len .}} group{{if ne (len .) 1}}s{{end}}{{else}}no groups{{end}}</dd></div>
+      </dl>
+      {{if .Security.OIDC.Issuer}}
+      <form method="post" action="/security/oidc/test" class="card-actions">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <button type="submit">{{template "icon" "refresh"}}Check connection</button>
+      </form>
+      {{end}}
+    </section>
+
+    {{if .Security.Check.Ran}}
+    <section class="card config-wide oidc-check" aria-labelledby="oidc-check-heading" role="status">
+      <div class="card-heading">
+        <div>
+          <h2 id="oidc-check-heading">Connection check</h2>
+          <p>Discovery was read from this pod, the same path sign-in uses.</p>
+        </div>
+        {{if .Security.Check.OK}}<span class="status-pill status-ready">Reachable</span>{{else}}<span class="status-pill status-error">Failed</span>{{end}}
+      </div>
+      {{if .Security.Check.OK}}
+      <dl class="definition-list compact">
+        <div><dt>Issuer</dt><dd><code class="selectable">{{.Security.Check.Issuer}}</code></dd></div>
+        <div><dt>Authorization endpoint</dt><dd><code class="selectable">{{.Security.Check.Metadata.AuthorizationEndpoint}}</code></dd></div>
+        <div><dt>Token endpoint</dt><dd><code class="selectable">{{.Security.Check.Metadata.TokenEndpoint}}</code></dd></div>
+        <div><dt>ID token signing</dt><dd>{{range $index, $algorithm := .Security.Check.Metadata.SigningAlgorithms}}{{if $index}}, {{end}}{{$algorithm}}{{else}}Not advertised{{end}}</dd></div>
+        <div><dt>Sign-out endpoint</dt><dd>{{if .Security.Check.Metadata.EndSessionEndpoint}}<code class="selectable">{{.Security.Check.Metadata.EndSessionEndpoint}}</code>{{else}}None{{end}}</dd></div>
+      </dl>
+      {{range .Security.Check.Notes}}<div class="alert warning">{{template "icon" "alert"}}<span>{{.}}</span></div>{{end}}
+      <p class="form-note">This checks discovery only. To test the whole sign-in, sign out and use the provider's button; the local admin account remains available if it fails.</p>
+      {{else}}
+      <div class="alert error">{{template "icon" "alert"}}<span>{{.Security.Check.Error}}</span></div>
+      <p class="form-note">Check that the issuer URL is exact, and that this pod can resolve the provider's hostname and trusts its certificate.</p>
+      {{end}}
+    </section>
+    {{end}}
+
+    <form method="post" action="/security/oidc" class="card config-card config-wide">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <fieldset class="plain-fieldset">
+        <legend>Identity provider</legend>
+        <p class="config-description">Create an OpenID Connect application in your provider for this relay, then copy its details here. The client secret is stored in the <code>smtp-admin-auth</code> Secret, never in Git.</p>
+
+        <label class="check-row">
+          <input type="checkbox" name="oidc_enabled" {{if .Security.OIDC.Enabled}}checked{{end}}>
+          <span><strong>Offer single sign-on on the sign-in page</strong><small>Turning this off keeps the settings. The local admin account works either way.</small></span>
+        </label>
+
+        <div class="grid two">
+          <label><span class="field-label">Provider name</span>
+            <input name="oidc_display_name" value="{{.Security.OIDC.DisplayName}}" maxlength="40" placeholder="authentik" autocomplete="off">
+            <small>Shown as “Sign in with …”.</small>
+          </label>
+          <label><span class="field-label">Admin interface URL</span>
+            <input name="oidc_public_url" value="{{.Security.OIDC.PublicURL}}" required placeholder="https://smtp.example.com" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
+            <small>The redirect URI is this address plus <code>/auth/oidc/callback</code>.</small>
+          </label>
+        </div>
+
+        <label><span class="field-label">Issuer URL</span>
+          <input name="oidc_issuer" value="{{.Security.OIDC.Issuer}}" placeholder="https://auth.example.com/application/o/smtp-relay/" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
+          <small>From the provider's OpenID configuration. A <code>/.well-known/openid-configuration</code> URL also works; the exact issuer is read from it when you save.</small>
+        </label>
+
+        <div class="grid two">
+          <label><span class="field-label">Client ID</span>
+            <input name="oidc_client_id" value="{{.Security.OIDC.ClientID}}" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
+          </label>
+          <label><span class="field-label">Client secret</span>
+            <input type="password" name="oidc_client_secret" autocomplete="new-password" {{if .Security.OIDC.HasSecret}}placeholder="Saved"{{end}}>
+            <small>{{if .Security.OIDC.HasSecret}}Leave blank to keep the saved secret.{{else}}Use a confidential client.{{end}}</small>
+          </label>
+        </div>
+
+        <div class="grid two">
+          <label><span class="field-label">Administrator users</span>
+            <textarea name="oidc_admin_users" rows="4" spellcheck="false" autocapitalize="none" autocorrect="off" placeholder="colin&#10;ops@example.com">{{.Security.OIDC.AdminUsers}}</textarea>
+            <small>One per line. Matches the username claim, a verified email, or the subject ID.</small>
+          </label>
+          <label><span class="field-label">Administrator groups</span>
+            <textarea name="oidc_admin_groups" rows="4" spellcheck="false" autocapitalize="none" autocorrect="off" placeholder="SMTP Admins">{{.Security.OIDC.AdminGroups}}</textarea>
+            <small>One per line, matched exactly against the groups claim.</small>
+          </label>
+        </div>
+        <p class="form-note">Anyone who signs in but isn't listed here is refused. Groups are the safer choice: in some providers, users can change their own username.</p>
+
+        <details class="nested-details">
+          <summary>Claims, scopes, and sign-out</summary>
+          <div class="details-body">
+            <label><span class="field-label">Scopes</span>
+              <input name="oidc_scopes" value="{{.Security.OIDC.Scopes}}" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
+              <small>Must include <code>openid</code>. Add <code>groups</code> if your provider needs it to send group membership.</small>
+            </label>
+            <div class="grid two">
+              <label><span class="field-label">Username claim</span>
+                <input name="oidc_username_claim" value="{{.Security.OIDC.UsernameClaim}}" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
+              </label>
+              <label><span class="field-label">Groups claim</span>
+                <input name="oidc_groups_claim" value="{{.Security.OIDC.GroupsClaim}}" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
+                <small>Nested claims use dots, such as <code>realm_access.roles</code>.</small>
+              </label>
+            </div>
+            <label class="check-row">
+              <input type="checkbox" name="oidc_provider_logout" {{if .Security.OIDC.ProviderLogout}}checked{{end}}>
+              <span><strong>Also sign out of the provider</strong><small>Signing out also ends the provider session. Register <code>{{.Security.OIDC.PublicURL}}/login</code> as a post-logout redirect URI.</small></span>
+            </label>
+          </div>
+        </details>
+
+        <div class="card-actions"><button class="primary" type="submit">Save single sign-on</button></div>
+      </fieldset>
+    </form>
+  </div>
+</section>
+{{template "foot" .}}
+{{end}}

@@ -46,6 +46,7 @@ import (
 const (
 	passwordIterations               = 600_000
 	sessionLifetime                  = 8 * time.Hour
+	sessionCookie                    = "smtp_admin_session"
 	commandTimeout                   = 15 * time.Second
 	mailLogPath                      = "/var/log/smtp-admin/mail.log"
 	certificateName                  = "smtp-relay-admin"
@@ -87,6 +88,7 @@ type app struct {
 	monitor       *relayMonitor
 	metricsURL    string
 	sesHistory    *sesHistory
+	oidc          *oidcManager
 }
 
 type smtpConfig struct {
@@ -151,6 +153,16 @@ type pageData struct {
 	MetricsURL          string
 	Metrics             string
 	UpdatedAt           string
+	SSO                 ssoView
+	Security            securityView
+	Viewer              identity
+	RedirectTo          string
+}
+
+// ssoView is what the sign-in page needs to offer the identity provider.
+type ssoView struct {
+	Enabled bool
+	Name    string
 }
 
 type certificateProgressView struct {
@@ -309,6 +321,7 @@ func main() {
 		sessions:      newSessionStore(),
 		loginAttempts: newAttemptStore(),
 		sesHistory:    newSESHistory(kube, sesHistoryConfigMap),
+		oidc:          newOIDCManager(nil),
 	}
 	go a.recordSESHistoryPeriodically(logger)
 	staticFiles, err := fs.Sub(webFiles, "web/static")
@@ -326,6 +339,12 @@ func main() {
 	mux.HandleFunc("GET /login", a.loginGet)
 	mux.HandleFunc("POST /login", a.loginPost)
 	mux.HandleFunc("POST /logout", a.requireAuth(a.logoutPost))
+	mux.HandleFunc("GET "+oidcStartPath, a.oidcStart)
+	mux.HandleFunc("GET "+oidcCallbackPath, a.oidcCallback)
+	mux.HandleFunc("GET /security", a.requireAuth(a.securityGet))
+	mux.HandleFunc("POST /security/password", a.requireAuth(a.securityPasswordPost))
+	mux.HandleFunc("POST /security/oidc", a.requireAuth(a.securityOIDCPost))
+	mux.HandleFunc("POST /security/oidc/test", a.requireAuth(a.securityOIDCTest))
 	mux.HandleFunc("GET /config", a.requireAuth(a.configGet))
 	mux.HandleFunc("POST /config", a.requireAuth(a.configPost))
 	mux.HandleFunc("GET /queue", a.requireAuth(a.queueGet))
@@ -570,7 +589,7 @@ func (a *app) setupPost(w http.ResponseWriter, r *http.Request) {
 		a.render(w, "setup", pageData{Title: "First-run setup", Config: config, Error: "Could not save SMTP configuration: " + err.Error(), CSRF: r.FormValue("csrf")}, http.StatusInternalServerError)
 		return
 	}
-	if err := a.kube.upsertSecret(r.Context(), a.authSecret, map[string][]byte{"ADMIN_PASSWORD_HASH": []byte(hash)}); err != nil {
+	if err := a.kube.updateSecret(r.Context(), a.authSecret, func(data map[string][]byte) { data["ADMIN_PASSWORD_HASH"] = []byte(hash) }); err != nil {
 		a.render(w, "setup", pageData{Title: "First-run setup", Config: config, Error: "Could not save administrator password: " + err.Error(), CSRF: r.FormValue("csrf")}, http.StatusInternalServerError)
 		return
 	}
@@ -592,7 +611,8 @@ func (a *app) loginGet(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/queue", http.StatusSeeOther)
 		return
 	}
-	a.render(w, "login", pageData{Title: "Sign in"}, http.StatusOK)
+	settings, _ := a.loadOIDCSettings(r.Context())
+	a.renderLogin(w, settings, "", http.StatusOK)
 }
 
 func (a *app) loginPost(w http.ResponseWriter, r *http.Request) {
@@ -600,33 +620,30 @@ func (a *app) loginPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	remote := remoteHost(r)
+	secret, err := a.loadAuthSecret(r.Context())
+	settings := oidcSettingsFromSecret(secret)
 	if wait := a.loginAttempts.retryAfter(remote); wait > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
-		a.render(w, "login", pageData{Title: "Sign in", Error: "Too many failed attempts. Try again shortly."}, http.StatusTooManyRequests)
+		a.renderLogin(w, settings, "Too many failed attempts. Try again shortly.", http.StatusTooManyRequests)
 		return
 	}
-	secret, _, err := a.kube.getSecret(r.Context(), a.authSecret)
-	if err != nil || !verifyPassword(string(secret["ADMIN_PASSWORD_HASH"]), r.FormValue("password")) {
+	// The password is always checked, even for a wrong username, so both
+	// failures take the same time.
+	username := strings.ToLower(strings.TrimSpace(r.FormValue("username")))
+	validPassword := err == nil && verifyPassword(string(secret["ADMIN_PASSWORD_HASH"]), r.FormValue("password"))
+	if !validPassword || username != localAdminUsername {
 		a.loginAttempts.failed(remote)
+		log.Printf("auth: local sign-in failed from %s", remote)
 		time.Sleep(300 * time.Millisecond)
-		a.render(w, "login", pageData{Title: "Sign in", Error: "Invalid password."}, http.StatusUnauthorized)
+		a.renderLogin(w, settings, "Invalid username or password.", http.StatusUnauthorized)
 		return
 	}
 	a.loginAttempts.succeeded(remote)
-	token, err := a.sessions.create()
-	if err != nil {
+	if err := a.startSession(w, localIdentity()); err != nil {
 		http.Error(w, "could not create session", http.StatusInternalServerError)
 		return
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     "smtp_admin_session",
-		Value:    token,
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   true,
-		SameSite: http.SameSiteStrictMode,
-		MaxAge:   int(sessionLifetime.Seconds()),
-	})
+	log.Printf("auth: local sign-in succeeded for %q from %s", localAdminUsername, remote)
 	http.Redirect(w, r, "/queue", http.StatusSeeOther)
 }
 
@@ -637,7 +654,13 @@ func (a *app) logoutPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.sessions.destroy(r)
-	http.SetCookie(w, &http.Cookie{Name: "smtp_admin_session", Value: "", Path: "/", HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode, MaxAge: -1})
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode, MaxAge: -1})
+	// The provider's end-session page is opened from a page, not redirected
+	// to, because the form-action CSP would block a cross-origin redirect.
+	if target := a.providerLogoutURL(r.Context(), session); target != "" {
+		a.render(w, "continue", pageData{Title: "Signing out", RedirectTo: target, Notice: "Signed out of SMTP Relay. Continuing to " + session.Identity.Provider + "."}, http.StatusOK)
+		return
+	}
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
 
@@ -678,36 +701,10 @@ func (a *app) configPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	newPassword := r.FormValue("new_admin_password")
-	var newPasswordHash string
-	if newPassword != "" {
-		if newPassword != r.FormValue("new_admin_password_confirm") {
-			a.render(w, "config", pageData{Title: "Configuration", Config: config, Error: "The new administrator passwords do not match.", CSRF: session.CSRF, Configured: true, Authenticated: true}, http.StatusBadRequest)
-			return
-		}
-		if err := validatePassword(newPassword); err != nil {
-			a.render(w, "config", pageData{Title: "Configuration", Config: config, Error: err.Error(), CSRF: session.CSRF, Configured: true, Authenticated: true}, http.StatusBadRequest)
-			return
-		}
-		hash, err := hashPassword(newPassword)
-		if err != nil {
-			http.Error(w, "could not hash password", http.StatusInternalServerError)
-			return
-		}
-		newPasswordHash = hash
-	}
-
 	if err := a.kube.upsertSecret(r.Context(), a.configSecret, config.secretData(existing)); err != nil {
 		a.render(w, "config", pageData{Title: "Configuration", Config: config, Error: "Could not save configuration: " + err.Error(), CSRF: session.CSRF, Configured: true, Authenticated: true}, http.StatusInternalServerError)
 		return
 	}
-	if newPasswordHash != "" {
-		if err := a.kube.upsertSecret(r.Context(), a.authSecret, map[string][]byte{"ADMIN_PASSWORD_HASH": []byte(newPasswordHash)}); err != nil {
-			a.render(w, "config", pageData{Title: "Configuration", Config: config, Error: "SMTP settings were saved, but the administrator password could not be updated: " + err.Error(), CSRF: session.CSRF, Configured: true, Authenticated: true}, http.StatusInternalServerError)
-			return
-		}
-	}
-
 	a.render(w, "restarting", pageData{Title: "Configuration saved", Notice: "Postfix is restarting with the updated configuration."}, http.StatusOK)
 	a.restartPodSoon()
 }
@@ -998,15 +995,29 @@ func (a *app) certificateRemove(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := a.sessions.fromRequest(r); !ok {
+		current, ok := a.sessions.fromRequest(r)
+		if !ok {
 			http.Redirect(w, r, "/login", http.StatusSeeOther)
 			return
 		}
-		next(w, r)
+		next(&viewerWriter{ResponseWriter: w, viewer: current.Identity}, r)
 	}
 }
 
+// viewerWriter carries the signed-in identity to render, so every page can
+// show who is signed in without each handler passing it along.
+type viewerWriter struct {
+	http.ResponseWriter
+	viewer identity
+}
+
+func (w *viewerWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func (a *app) render(w http.ResponseWriter, name string, data pageData, status int) {
+	if viewer, ok := w.(*viewerWriter); ok && data.Authenticated {
+		data.Viewer = viewer.viewer
+		data.Viewer.IDToken = ""
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	if err := a.templates.ExecuteTemplate(w, name, data); err != nil {
@@ -2017,8 +2028,9 @@ func pbkdf2SHA256(password, salt []byte, iterations, keyLength int) []byte {
 }
 
 type session struct {
-	CSRF    string
-	Expires time.Time
+	CSRF     string
+	Expires  time.Time
+	Identity identity
 }
 
 type sessionStore struct {
@@ -2030,7 +2042,7 @@ func newSessionStore() *sessionStore {
 	return &sessionStore{sessions: make(map[string]session)}
 }
 
-func (s *sessionStore) create() (string, error) {
+func (s *sessionStore) create(id identity) (string, error) {
 	token, err := randomToken(32)
 	if err != nil {
 		return "", err
@@ -2047,12 +2059,12 @@ func (s *sessionStore) create() (string, error) {
 			delete(s.sessions, key)
 		}
 	}
-	s.sessions[token] = session{CSRF: csrf, Expires: now.Add(sessionLifetime)}
+	s.sessions[token] = session{CSRF: csrf, Expires: now.Add(sessionLifetime), Identity: id}
 	return token, nil
 }
 
 func (s *sessionStore) fromRequest(r *http.Request) (session, bool) {
-	cookie, err := r.Cookie("smtp_admin_session")
+	cookie, err := r.Cookie(sessionCookie)
 	if err != nil {
 		return session{}, false
 	}
@@ -2067,13 +2079,32 @@ func (s *sessionStore) fromRequest(r *http.Request) (session, bool) {
 }
 
 func (s *sessionStore) destroy(r *http.Request) {
-	cookie, err := r.Cookie("smtp_admin_session")
-	if err != nil {
-		return
-	}
 	s.mu.Lock()
-	delete(s.sessions, cookie.Value)
+	delete(s.sessions, sessionToken(r))
 	s.mu.Unlock()
+}
+
+// revoke ends every session except the one named by keepToken for which keep
+// returns false, and reports how many ended.
+func (s *sessionStore) revoke(keepToken string, keep func(session) bool) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ended := 0
+	for token, value := range s.sessions {
+		if token != keepToken && !keep(value) {
+			delete(s.sessions, token)
+			ended++
+		}
+	}
+	return ended
+}
+
+func sessionToken(r *http.Request) string {
+	cookie, err := r.Cookie(sessionCookie)
+	if err != nil {
+		return ""
+	}
+	return cookie.Value
 }
 
 func randomToken(length int) (string, error) {
@@ -2344,6 +2375,40 @@ func (k *kubeClient) upsertSecret(ctx context.Context, name string, data map[str
 	}
 	_, err = k.request(ctx, http.MethodPut, k.secretURL(name), resource, nil)
 	return err
+}
+
+// updateSecret changes some keys and keeps the rest. The write carries the
+// resourceVersion it read, so a concurrent change is retried, not overwritten.
+func (k *kubeClient) updateSecret(ctx context.Context, name string, change func(map[string][]byte)) error {
+	for attempt := 0; attempt < 3; attempt++ {
+		existing, resourceVersion, err := k.getSecret(ctx, name)
+		missing := errors.Is(err, errNotFound)
+		if err != nil && !missing {
+			return err
+		}
+		data := make(map[string][]byte, len(existing)+1)
+		for key, value := range existing {
+			data[key] = value
+		}
+		change(data)
+		resource := secretResource{
+			APIVersion: "v1",
+			Kind:       "Secret",
+			Metadata:   resourceMetadata{Name: name, Namespace: k.namespace, ResourceVersion: resourceVersion},
+			Data:       data,
+		}
+		var status int
+		if missing {
+			status, err = k.request(ctx, http.MethodPost, k.secretCollectionURL(), resource, nil)
+		} else {
+			status, err = k.request(ctx, http.MethodPut, k.secretURL(name), resource, nil)
+		}
+		if status == http.StatusConflict {
+			continue
+		}
+		return err
+	}
+	return errors.New("the Secret kept changing while it was being saved; try again")
 }
 
 func (k *kubeClient) deleteSecret(ctx context.Context, name string) error {

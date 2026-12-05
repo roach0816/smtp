@@ -2,7 +2,7 @@
 
 This repository deploys a Postfix-to-Amazon-SES relay through Rancher
 Continuous Delivery (Fleet), together with a small local administration UI.
-The current application release is **0.18.1**.
+The current application release is **0.19.0**.
 The UI provides:
 
 1. A first-run configuration wizard and ongoing configuration editor.
@@ -11,6 +11,8 @@ The UI provides:
 3. Lightweight queue, delivery, rejection, delay, and relay-health statistics.
 4. cert-manager certificate configuration, status, renewal, and removal.
 5. Relay health checks and metrics for Zabbix, with automatic discovery.
+6. A local `admin` account that always works, plus optional single sign-on
+   through any OpenID Connect identity provider, such as authentik.
 
 No SMTP configuration, SES credential, or administrator password is committed
 to Git. The wizard stores runtime values in Kubernetes Secrets inside the
@@ -18,7 +20,11 @@ to Git. The wizard stores runtime values in Kubernetes Secrets inside the
 
 ## Lightweight design
 
-The admin application is a dependency-free Go binary of about 8 MiB. Its
+The admin application is a Go binary of about 10 MiB. Its only third-party
+code is the maintained OpenID Connect and OAuth 2.0 libraries
+([`go-oidc`](https://github.com/coreos/go-oidc) and
+[`x/oauth2`](https://pkg.go.dev/golang.org/x/oauth2)) used for optional single
+sign-on. Its
 container is based on the same `boky/postfix:5.1.0` image as the relay, so K3s
 reuses almost all image layers already present on each node. Its default
 resource request is 10 millicores and 24 MiB of memory.
@@ -26,7 +32,7 @@ resource request is 10 millicores and 24 MiB of memory.
 The admin container runs as a sidecar in the single Postfix pod. Both
 containers mount the same queue volume, allowing the UI to use Postfix's own
 `postqueue` and `postsuper` tools. There is no database, JavaScript framework,
-external identity provider, analytics, or telemetry.
+analytics, or telemetry, and an identity provider is optional.
 
 ## What is deployed
 
@@ -37,7 +43,7 @@ external identity provider, analytics, or telemetry.
 - Metrics Service: `ClusterIP`, TCP/9154, inside the cluster only
 - Queue: 1 Gi persistent volume
 - Postfix image: `boky/postfix:5.1.0`, including native ARM64 support
-- Admin image: `ghcr.io/roach0816/smtp-admin:0.18.1`
+- Admin image: `ghcr.io/roach0816/smtp-admin:0.19.0`
 
 The pinned upstream Postfix chart is vendored at
 `deploy/smtp/charts/mail-5.1.0.tgz`. Rancher Fleet requires local Helm-chart
@@ -60,7 +66,7 @@ rejected: Access denied`.
 | Secret | Contents |
 | --- | --- |
 | `smtp-runtime-config` | Relay host, SES SMTP credentials, hostname, domains, networks, TLS policy, timezone, and log format |
-| `smtp-admin-auth` | Salted PBKDF2-SHA256 administrator password hash |
+| `smtp-admin-auth` | Salted PBKDF2-SHA256 hash of the local `admin` password, and the optional single sign-on settings (`OIDC_*` keys, including the client secret) |
 | `smtp-admin-tls` | Auto-generated self-signed keypair, or a cert-manager-managed keypair when enabled |
 
 The interface also keeps one ConfigMap, `smtp-relay-ses-history`, holding
@@ -84,7 +90,7 @@ Pushing the `admin/` directory to `main` starts
 ARM64/AMD64 image to:
 
 ```text
-ghcr.io/roach0816/smtp-admin:0.18.1
+ghcr.io/roach0816/smtp-admin:0.19.0
 ```
 
 Before deploying, confirm the workflow completed and make the GHCR package
@@ -205,7 +211,7 @@ and the browser displays a trust warning. The connection is still encrypted.
 
 The wizard requests:
 
-- An administrator password of at least 12 characters; there is no username.
+- A password of at least 12 characters for the local `admin` account.
 - Postfix hostname and timezone.
 - Amazon SES relay hostname, SMTP username, and SMTP password.
 - Allowed sender domains.
@@ -242,12 +248,110 @@ Then point `smtp2.roach3s.com` at the shared MetalLB VIP and verify clients
 before moving the production `smtp.roach3s.com` record. Keep the old Docker
 relay available until the DNS TTL expires and clients are verified.
 
+## Single sign-on (optional)
+
+Administrators can sign in through an OpenID Connect identity provider as well
+as with the local account. The local account, username `admin`, can't be turned
+off. It's the recovery route when the provider is down, misconfigured, or
+unreachable from the cluster. Single sign-on is configured on the **Security**
+page and takes effect without restarting the relay.
+
+The relay is a confidential OIDC client. It uses the authorization-code flow
+with PKCE (S256), a nonce, and single-use state, and it verifies the ID token's
+signature, issuer, audience, and expiry. Signing in doesn't make someone an
+administrator by itself: the user's subject ID, username claim, or verified
+email must be listed on the Security page, or the user must be in a listed
+group. Everyone else is refused.
+
+### authentik
+
+The existing provider is authentik at `https://auth.roach3s.com`.
+
+1. In authentik's admin interface, open **Applications → Applications →
+   Create with provider**. Name it `SMTP Relay`, slug `smtp-relay`.
+2. Choose **OAuth2/OpenID Connect**, with **Client type: Confidential**.
+3. Add one **strict** redirect URI, exactly:
+   `https://smtp.roach3s.com/auth/oidc/callback`
+   (the Security page shows this value for the URL it was opened on).
+4. Select a **Signing Key**, such as the authentik self-signed certificate, so
+   ID tokens are signed with RS256. Without one, authentik signs with the
+   client secret (HS256), which the relay rejects.
+5. Keep the default `openid`, `profile`, and `email` scopes. authentik's
+   `profile` scope already includes the user's `groups`.
+6. Create a group such as `SMTP Admins` and add the administrators. Bind the
+   group to the application under **Policy / Group / User Bindings** so other
+   users are refused by authentik as well as by the relay.
+7. Open `https://auth.roach3s.com/application/o/smtp-relay/.well-known/openid-configuration`
+   and note the `issuer` value. With authentik's default per-provider issuer
+   mode it is `https://auth.roach3s.com/application/o/smtp-relay/`, including
+   the trailing slash.
+8. On the relay's **Security** page, enter:
+   - **Provider name**: `authentik`.
+   - **Admin interface URL**: `https://smtp.roach3s.com`.
+   - **Issuer URL**: the issuer from step 7. The discovery URL also works.
+   - **Client ID** and **Client secret**: from the authentik provider.
+   - **Administrator groups**: `SMTP Admins`.
+9. Turn on **Offer single sign-on on the sign-in page**, then save. Saving
+   checks discovery from the relay pod and refuses to turn single sign-on on if
+   the provider can't be reached or the issuer doesn't match. **Check
+   connection** repeats that check later.
+10. In a private browser window, choose **Sign in with authentik**. Also confirm
+    that a user outside `SMTP Admins` is refused, and that `admin` still signs
+    in with the local password.
+
+To also end the authentik session when signing out of the relay, turn on **Also
+sign out of the provider** (under *Claims, scopes, and sign-out*). If authentik
+asks for allowed post-logout redirect URIs, add `https://smtp.roach3s.com/login`.
+
+### Other providers
+
+Any provider that supports OpenID Connect discovery works. Set the claims to
+match what the provider sends:
+
+| Provider | Issuer URL | Administrators |
+| --- | --- | --- |
+| Keycloak | `https://<host>/realms/<realm>` | Add a *Group Membership* mapper (full group path off) for `groups`, or set the groups claim to `realm_access.roles` |
+| Microsoft Entra ID | `https://login.microsoftonline.com/<tenant-id>/v2.0` | The `groups` claim lists group **object IDs**; enter those IDs |
+| Google | `https://accounts.google.com` | No groups; list administrators' email addresses (verified emails only) |
+| Pocket ID, Authelia, Zitadel, Okta, Auth0 | As shown in the provider's discovery document | Use a groups claim if the provider sends one; namespaced claims such as `https://example.com/groups` are read by their full name |
+
+Prefer groups over usernames: in some providers, users can change their own
+username. An email address only matches when the provider marks it verified.
+
+### Requirements and limits
+
+- The relay pod itself must resolve the provider's hostname and trust its HTTPS
+  certificate. Its runtime image uses the public CA bundle; a provider using a
+  private CA isn't supported. **Check connection** runs from the pod, so it
+  tests the same path that sign-in uses.
+- Sessions last 8 hours and are kept in memory. Saving single sign-on settings
+  immediately ends provider sessions that the new settings no longer allow.
+  Removing someone from the group in the provider takes effect at their next
+  sign-in, within 8 hours, or immediately after a pod restart.
+- Sign-in successes and failures are logged without passwords or tokens:
+  `kubectl -n smtp logs statefulset/smtp-relay -c smtp-admin | grep 'auth:'`.
+
+### Recovery and rollback
+
+- **Provider down:** sign in as `admin` with the local password. The sign-in
+  page always shows the local form.
+- **Turn single sign-on off:** clear the checkbox on the Security page and save.
+  The settings are kept for later. Without the UI:
+  `kubectl -n smtp patch secret smtp-admin-auth --type merge -p '{"stringData":{"OIDC_ENABLED":"false"}}'`.
+- **Local password forgotten:** sign in through the provider and set a new one on
+  the Security page. An administrator signed in through the provider can reset it
+  without the old password; a local session must enter the current one.
+- **Both lost:** removing the `ADMIN_PASSWORD_HASH` key from `smtp-admin-auth`
+  reopens the first-run wizard, which asks for the SMTP settings again.
+
 ## Security boundaries
 
 - The admin Service and SMTP Service are limited to private source CIDRs at the
   LoadBalancer.
-- The admin interface uses HTTPS, HttpOnly/SameSite/Secure session cookies,
-  CSRF tokens, login throttling, and no username.
+- The admin interface uses HTTPS, HttpOnly/SameSite=Strict/Secure session
+  cookies, CSRF tokens, and login throttling. The local account is `admin`;
+  optional single sign-on uses OpenID Connect with PKCE, nonce, and
+  administrator allow-lists (see [Single sign-on](#single-sign-on-optional)).
 - Queue commands and identifiers are strictly allow-listed; arbitrary shell
   commands cannot be submitted through the UI.
 - The service account is namespace-scoped. Reads and updates are limited to
@@ -287,8 +391,9 @@ the root value. Run this before committing a release:
 ```
 
 The image workflow runs the same check and refuses to publish mismatched or
-malformed versions. Release `0.18.1` is a FIX increment from `0.18.0`. The page behind an open
-dialog, such as the 12-month SES cost history, no longer scrolls.
+malformed versions. Release `0.19.0` is a MINOR increment from `0.19.0`. It adds optional single
+sign-on through any OpenID Connect provider, a Security page, and the `admin`
+username for the always-available local account.
 
 ### Releasing without a deployment gap
 
@@ -425,7 +530,9 @@ with the same calendar point in the previous month. **View 12-month history** on
 the cost card opens a monthly chart and table. Totals for finished months are
 saved to the `smtp-relay-ses-history` ConfigMap every six hours and whenever the
 Dashboard loads, so history builds up beyond the log retention; months from
-before the first save show as not tracked. Certificate lifecycle details
+before the first save show as not tracked. The **Security** page changes the
+local `admin` password and configures single sign-on; neither restarts the
+relay. Certificate lifecycle details
 and controls live on the dedicated Certificate page. The health banner applies
 the same default thresholds as the Zabbix template.
 

@@ -8,6 +8,9 @@
 {{- else if eq . "send"}}<path d="m4 12 16-8-6 16-3-7z"/>
 {{- else if eq . "download"}}<path d="M12 4v11M7 11l5 5 5-5M5 20h14"/>
 {{- else if eq . "close"}}<path d="M6 6l12 12M18 6 6 18"/>
+{{- else if eq . "security"}}<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>
+{{- else if eq . "key"}}<circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M17 6l3 3M15 8l2 2"/>
+{{- else if eq . "user"}}<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>
 {{- else if eq . "check"}}<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>
 {{- else}}<path d="M12 4 2.5 20h19zM12 10v4M12 17v.1"/>{{end -}}
 </svg>{{end}}
@@ -27,6 +30,9 @@
   <meta name="theme-color" content="#f5f7f6" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#0f1613" media="(prefers-color-scheme: dark)">
 {{- end}}
+{{- if .RedirectTo}}
+  <meta http-equiv="refresh" content="0;url={{.RedirectTo}}">
+{{- end}}
   <title>{{.Title}} · SMTP Relay</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
   <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
@@ -45,8 +51,15 @@
     <a href="/monitoring"{{if eq .Title "Monitoring"}} aria-current="page"{{end}}>{{template "icon" "monitoring"}}Monitoring</a>
     <a href="/config"{{if eq .Title "Configuration"}} aria-current="page"{{end}}>{{template "icon" "config"}}Configuration</a>
     <a href="/certificate"{{if eq .Title "HTTPS certificate"}} aria-current="page"{{end}}>{{template "icon" "certificate"}}Certificate</a>
+    <a href="/security"{{if eq .Title "Security"}} aria-current="page"{{end}}>{{template "icon" "security"}}Security</a>
   </nav>
   <div class="sidebar-end">
+    {{if .Viewer.Username}}
+    <div class="viewer" title="Signed in as {{.Viewer.Username}}">
+      {{template "icon" "user"}}
+      <span><strong>{{.Viewer.Username}}</strong><small>{{if eq .Viewer.Method "oidc"}}via {{.Viewer.Provider}}{{else}}Local account{{end}}</small></span>
+    </div>
+    {{end}}
     <form method="post" action="/logout">
       <input type="hidden" name="csrf" value="{{.CSRF}}">
       <button class="link-button" type="submit">{{template "icon" "signout"}}Sign out</button>

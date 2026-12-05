@@ -3,15 +3,36 @@
 <section class="login-card">
   <img class="login-mark" src="/static/favicon.svg" alt="">
   <h1>Sign in to SMTP Relay</h1>
-  <p class="muted">Enter the administrator password. No username is required.</p>
+  {{if .SSO.Enabled}}
+  <p class="muted">Use your {{.SSO.Name}} account. If {{.SSO.Name}} is unavailable, sign in as the local admin.</p>
+  {{else}}
+  <p class="muted">Sign in with the local administrator account.</p>
+  {{end}}
   {{template "alerts" .}}
+  {{if .SSO.Enabled}}
+  <a class="button primary sso-button" href="/auth/oidc/start">{{template "icon" "key"}}Sign in with {{.SSO.Name}}</a>
+  <p class="login-divider"><span>or use the local admin account</span></p>
+  {{end}}
   <form method="post" action="/login" class="stack">
-    <label>Password
-      <input type="password" name="password" required autofocus autocomplete="current-password" enterkeyhint="go">
+    <label>Username
+      <input name="username" required {{if not .SSO.Enabled}}autofocus{{end}} autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="next">
     </label>
-    <button class="primary" type="submit">Sign in</button>
+    <label>Password
+      <input type="password" name="password" required autocomplete="current-password" enterkeyhint="go">
+    </label>
+    <button {{if not .SSO.Enabled}}class="primary" {{end}}type="submit">Sign in</button>
   </form>
 </section>
 {{template "foot" .}}
 {{end}}
 
+{{define "continue"}}
+{{template "head" .}}
+<section class="login-card center">
+  <div class="spinner" aria-hidden="true"></div>
+  <h1>{{.Title}}</h1>
+  <p>{{.Notice}}</p>
+  <a class="button" href="{{.RedirectTo}}">Continue</a>
+</section>
+{{template "foot" .}}
+{{end}}
