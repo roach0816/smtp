@@ -2,7 +2,7 @@
 
 This repository deploys a Postfix-to-Amazon-SES relay through Rancher
 Continuous Delivery (Fleet), together with a small local administration UI.
-The current application release is **0.19.0**.
+The current application release is **0.20.0**.
 The UI provides:
 
 1. A first-run configuration wizard and ongoing configuration editor.
@@ -43,7 +43,7 @@ analytics, or telemetry, and an identity provider is optional.
 - Metrics Service: `ClusterIP`, TCP/9154, inside the cluster only
 - Queue: 1 Gi persistent volume
 - Postfix image: `boky/postfix:5.1.0`, including native ARM64 support
-- Admin image: `ghcr.io/roach0816/smtp-admin:0.19.0`
+- Admin image: `ghcr.io/roach0816/smtp-admin:0.20.0`
 
 The pinned upstream Postfix chart is vendored at
 `deploy/smtp/charts/mail-5.1.0.tgz`. Rancher Fleet requires local Helm-chart
@@ -77,7 +77,18 @@ other message details). It feeds the 12-month SES cost history and outlives the
 The SMTP Secret is imported as Postfix environment variables when the pod
 starts. Saving configuration recreates the pod so Postfix receives the new
 values. Sessions are intentionally memory-only, so a restart signs the
-administrator out.
+administrator out. A session lasts 8 hours from sign-in, with no idle
+extension; single sign-on group membership is checked at sign-in only. The
+account card at the bottom of the sidebar opens an **Account** dialog showing
+these details for the current session, read from `GET /auth/session`.
+
+The interface uses the connection's source address for sign-in throttling,
+audit logs, and the Account dialog. The chart publishes the admin Service
+directly with `externalTrafficPolicy: Local`, so that address is the client's.
+If you put the interface behind reverse proxies, set the `TRUSTED_PROXY_HOPS`
+environment variable on the `smtp-admin` container to the number of proxies.
+The client is then read from `X-Forwarded-For`, counting that many entries
+from the right; entries further left are supplied by the client and ignored.
 
 Kubernetes Secrets prevent values from being stored in this repository, but
 they are not automatically encrypted in every cluster datastore. Consider
@@ -90,7 +101,7 @@ Pushing the `admin/` directory to `main` starts
 ARM64/AMD64 image to:
 
 ```text
-ghcr.io/roach0816/smtp-admin:0.19.0
+ghcr.io/roach0816/smtp-admin:0.20.0
 ```
 
 Before deploying, confirm the workflow completed and make the GHCR package
@@ -391,9 +402,10 @@ the root value. Run this before committing a release:
 ```
 
 The image workflow runs the same check and refuses to publish mismatched or
-malformed versions. Release `0.19.0` is a MINOR increment from `0.19.0`. It adds optional single
-sign-on through any OpenID Connect provider, a Security page, and the `admin`
-username for the always-available local account.
+malformed versions. Release `0.20.0` is a MINOR increment from `0.19.0`. It adds
+a signed-in account card to the sidebar and an Account dialog with the current
+session's details, served by `GET /auth/session`, and the optional
+`TRUSTED_PROXY_HOPS` setting for running behind reverse proxies.
 
 ### Releasing without a deployment gap
 

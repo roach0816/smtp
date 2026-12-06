@@ -11,6 +11,8 @@
 {{- else if eq . "security"}}<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>
 {{- else if eq . "key"}}<circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M17 6l3 3M15 8l2 2"/>
 {{- else if eq . "user"}}<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>
+{{- else if eq . "shield"}}<path d="M12 3 5 6v6c0 4.5 3 7.5 7 9 4-1.5 7-4.5 7-9V6z"/>
+{{- else if eq . "clock"}}<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>
 {{- else if eq . "check"}}<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>
 {{- else}}<path d="M12 4 2.5 20h19zM12 10v4M12 17v.1"/>{{end -}}
 </svg>{{end}}
@@ -55,16 +57,17 @@
   </nav>
   <div class="sidebar-end">
     {{if .Viewer.Username}}
-    <div class="viewer" title="Signed in as {{.Viewer.Username}}">
-      {{template "icon" "user"}}
-      <span><strong>{{.Viewer.Username}}</strong><small>{{if eq .Viewer.Method "oidc"}}via {{.Viewer.Provider}}{{else}}Local account{{end}}</small></span>
-    </div>
-    {{end}}
+    <button type="button" class="account-card" data-account-open aria-haspopup="dialog" aria-controls="account-dialog" aria-label="Account and session for {{.Viewer.Username}}">
+      <span class="avatar">{{template "icon" "user"}}</span>
+      <span class="account-card-text"><strong>{{.Viewer.Username}}</strong><small>{{template "account_subtitle" .Viewer}}</small></span>
+    </button>
+    {{else}}
     <form method="post" action="/logout">
       <input type="hidden" name="csrf" value="{{.CSRF}}">
       <button class="link-button" type="submit">{{template "icon" "signout"}}Sign out</button>
     </form>
-    <footer class="site-footer">SMTP Relay {{appVersion}}</footer>
+    {{end}}
+    <footer class="site-footer">Version {{appVersion}}</footer>
   </div>
 </header>
 {{else}}
@@ -77,6 +80,7 @@
 </main>
 {{if not .Authenticated}}<footer class="site-footer">SMTP Relay {{appVersion}}</footer>{{end}}
 </div>
+{{if and .Authenticated .Viewer.Username}}{{template "account_dialog" .}}{{end}}
 <dialog id="confirm-dialog" aria-labelledby="confirm-title">
   <form method="dialog">
     <h2 id="confirm-title">Please confirm</h2>
@@ -89,6 +93,51 @@
 </dialog>
 </body>
 </html>
+{{end}}
+
+{{define "account_subtitle"}}{{if eq .Method "oidc"}}via {{.Provider}}{{else}}Local account{{end}}{{end}}
+
+{{/* The header comes from the signed-in user already on the page. app.js
+     fetches the session details each time the dialog opens. */}}
+{{define "account_dialog"}}
+<dialog id="account-dialog" class="account-dialog" aria-labelledby="account-title">
+  <div class="account-dialog-body">
+    <div class="account-dialog-top">
+      <h2 id="account-title">Account</h2>
+      <form method="dialog"><button class="icon-button" aria-label="Close">{{template "icon" "close"}}</button></form>
+    </div>
+    <div class="account-header">
+      <span class="avatar avatar-large">{{template "icon" "user"}}</span>
+      <div class="account-identity">
+        <div class="account-name">
+          <strong>{{.Viewer.Username}}</strong>
+          {{if eq .Viewer.Method "oidc"}}<span class="account-pill pill-sso">SSO</span>
+          {{else}}<span class="account-pill pill-recovery" title="Local recovery account: always signs in with its password and can't be disabled or deleted">Recovery</span>{{end}}
+        </div>
+        <span class="account-subtitle">{{template "account_subtitle" .Viewer}}</span>
+      </div>
+    </div>
+    <div class="account-loading" data-account-loading role="status" hidden><span class="spinner" aria-hidden="true"></span>Loading session details…</div>
+    <div class="alert error" data-account-error role="alert" hidden>{{template "icon" "alert"}}<span>Session details couldn't be loaded. Try again in a moment.</span></div>
+    <div data-account-details hidden>
+      <section class="account-section" aria-labelledby="account-section-account">
+        <h3 id="account-section-account">{{template "icon" "shield"}}Account</h3>
+        <dl class="account-rows" data-account-rows="account"></dl>
+      </section>
+      <section class="account-section" aria-labelledby="account-section-session">
+        <h3 id="account-section-session">{{template "icon" "clock"}}This session</h3>
+        <dl class="account-rows" data-account-rows="session"></dl>
+      </section>
+    </div>
+  </div>
+  <div class="account-actions">
+    {{if eq .Viewer.Method "local"}}<a class="button" href="/security#local-admin" data-account-close>{{template "icon" "key"}}Change password</a>{{end}}
+    <form method="post" action="/logout">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <button class="primary" type="submit">{{template "icon" "signout"}}Sign out</button>
+    </form>
+  </div>
+</dialog>
 {{end}}
 
 {{define "alerts"}}

@@ -654,7 +654,7 @@ func TestSummarizeQueue(t *testing.T) {
 
 func TestTemplatesRender(t *testing.T) {
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.19.0-test" },
+		"appVersion":    func() string { return "0.20.0-test" },
 		"formatTime":    func(int64) string { return "now" },
 		"formatBytes":   formatBytes,
 		"formatAge":     func(int64) string { return "20m" },
@@ -684,7 +684,7 @@ func TestTemplatesRender(t *testing.T) {
 
 func TestDashboardConfigurationAndCertificatePresentation(t *testing.T) {
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.19.0-test" },
+		"appVersion":    func() string { return "0.20.0-test" },
 		"formatTime":    func(int64) string { return "now" },
 		"formatBytes":   formatBytes,
 		"formatAge":     func(int64) string { return "20m" },
@@ -717,7 +717,7 @@ func TestDashboardConfigurationAndCertificatePresentation(t *testing.T) {
 	if !strings.Contains(dashboard, "Previous 24h: 10") || !strings.Contains(dashboard, "Same point in June: $0.0052") || !strings.Contains(dashboard, "trend-down") {
 		t.Fatal("dashboard omitted period comparisons")
 	}
-	if strings.Contains(dashboard, "no telemetry or external assets") || !strings.Contains(dashboard, "SMTP Relay 0.19.0-test</footer>") {
+	if strings.Contains(dashboard, "no telemetry or external assets") || !strings.Contains(dashboard, "SMTP Relay 0.20.0-test</footer>") {
 		t.Fatal("footer was not simplified")
 	}
 
@@ -1091,7 +1091,7 @@ func TestWriteUIPreview(t *testing.T) {
 		t.Skip("SMTP_ADMIN_PREVIEW_DIR is not set")
 	}
 	funcs := template.FuncMap{
-		"appVersion":    func() string { return "0.19.0-preview" },
+		"appVersion":    func() string { return "0.20.0-preview" },
 		"formatTime":    func(int64) string { return "2026-07-21 09:45 EDT" },
 		"formatBytes":   formatBytes,
 		"formatAge":     func(int64) string { return "20m" },
@@ -1135,6 +1135,11 @@ func TestWriteUIPreview(t *testing.T) {
 				Check: oidcCheck{Ran: true, OK: true, Issuer: "https://auth.roach3s.com/application/o/smtp-relay/", Metadata: providerMetadata{AuthorizationEndpoint: "https://auth.roach3s.com/application/o/authorize/", TokenEndpoint: "https://auth.roach3s.com/application/o/token/", EndSessionEndpoint: "https://auth.roach3s.com/application/o/smtp-relay/end-session/", SigningAlgorithms: []string{"RS256"}}}}}},
 		"security-local.html": {name: "security", data: pageData{Title: "Security", CSRF: "preview", Authenticated: true, Viewer: localIdentity(),
 			Security: securityView{LocalSession: true, OIDC: oidcSettings{Scopes: defaultOIDCScopes, UsernameClaim: defaultUsernameClaim, GroupsClaim: defaultGroupsClaim, PublicURL: "https://smtp.roach3s.com"}}}},
+		// The Account dialog fetches /auth/session; serve these with a mock API.
+		"account-local.html": {name: "monitoring", data: pageData{Title: "Monitoring", CSRF: "preview", Authenticated: true, Viewer: localIdentity(),
+			Health: buildRelayHealth(healthySnapshot(time.Now())), MetricsURL: "http://smtp-relay-metrics.smtp.svc:9154/metrics", Metrics: formatMetrics(healthySnapshot(time.Now())), UpdatedAt: "2026-07-21 09:45:00 EDT"}},
+		"account-sso.html": {name: "monitoring", data: pageData{Title: "Monitoring", CSRF: "preview", Authenticated: true, Viewer: identity{Method: authMethodOIDC, Username: "jordan.lee@example.com", Provider: "authentik"},
+			Health: buildRelayHealth(healthySnapshot(time.Now())), MetricsURL: "http://smtp-relay-metrics.smtp.svc:9154/metrics", Metrics: formatMetrics(healthySnapshot(time.Now())), UpdatedAt: "2026-07-21 09:45:00 EDT"}},
 		"config.html": {name: "config", data: pageData{Title: "Configuration", CSRF: "preview", Config: func() smtpConfig {
 			config := defaultConfig()
 			config.MessageSizeLimit = "26214400"

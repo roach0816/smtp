@@ -339,6 +339,7 @@ func main() {
 	mux.HandleFunc("GET /login", a.loginGet)
 	mux.HandleFunc("POST /login", a.loginPost)
 	mux.HandleFunc("POST /logout", a.requireAuth(a.logoutPost))
+	mux.HandleFunc("GET "+sessionInfoPath, a.sessionInfo)
 	mux.HandleFunc("GET "+oidcStartPath, a.oidcStart)
 	mux.HandleFunc("GET "+oidcCallbackPath, a.oidcCallback)
 	mux.HandleFunc("GET /security", a.requireAuth(a.securityGet))
@@ -387,6 +388,11 @@ func main() {
 	server.TLSConfig = tlsConfig
 	a.monitor = newRelayMonitor(mailLogPath, envOr("SMTP_PROBE_ADDRESS", "127.0.0.1:587"), servedCertificate)
 	a.metricsURL = os.Getenv("METRICS_URL")
+	hops, hopsErr := parseTrustedProxyHops(os.Getenv("TRUSTED_PROXY_HOPS"))
+	if hopsErr != nil {
+		logger.Printf("ignoring TRUSTED_PROXY_HOPS: %v; using the connection's address", hopsErr)
+	}
+	trustedProxyHops = hops
 
 	go func() {
 		logger.Printf("listening with HTTPS on %s", server.Addr)
@@ -1955,12 +1961,10 @@ func redirectError(w http.ResponseWriter, r *http.Request, path, message string)
 	http.Redirect(w, r, path+"?error="+url.QueryEscape(message), http.StatusSeeOther)
 }
 
+// remoteHost is the client address used for sign-in throttling, audit logs,
+// and the Account dialog. See clientAddress for how proxies are handled.
 func remoteHost(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
+	return clientAddress(r, trustedProxyHops)
 }
 
 func envOr(name, fallback string) string {
@@ -2029,6 +2033,7 @@ func pbkdf2SHA256(password, salt []byte, iterations, keyLength int) []byte {
 
 type session struct {
 	CSRF     string
+	SignedIn time.Time
 	Expires  time.Time
 	Identity identity
 }
@@ -2059,7 +2064,7 @@ func (s *sessionStore) create(id identity) (string, error) {
 			delete(s.sessions, key)
 		}
 	}
-	s.sessions[token] = session{CSRF: csrf, Expires: now.Add(sessionLifetime), Identity: id}
+	s.sessions[token] = session{CSRF: csrf, SignedIn: now, Expires: now.Add(sessionLifetime), Identity: id}
 	return token, nil
 }
 
@@ -2347,15 +2352,23 @@ func newInClusterKubeClient() (*kubeClient, error) {
 }
 
 func (k *kubeClient) getSecret(ctx context.Context, name string) (map[string][]byte, string, error) {
-	var resource secretResource
-	status, err := k.request(ctx, http.MethodGet, k.secretURL(name), nil, &resource)
-	if status == http.StatusNotFound {
-		return nil, "", errNotFound
-	}
+	resource, err := k.getSecretResource(ctx, name)
 	if err != nil {
 		return nil, "", err
 	}
 	return resource.Data, resource.Metadata.ResourceVersion, nil
+}
+
+func (k *kubeClient) getSecretResource(ctx context.Context, name string) (secretResource, error) {
+	var resource secretResource
+	status, err := k.request(ctx, http.MethodGet, k.secretURL(name), nil, &resource)
+	if status == http.StatusNotFound {
+		return secretResource{}, errNotFound
+	}
+	if err != nil {
+		return secretResource{}, err
+	}
+	return resource, nil
 }
 
 func (k *kubeClient) upsertSecret(ctx context.Context, name string, data map[string][]byte) error {

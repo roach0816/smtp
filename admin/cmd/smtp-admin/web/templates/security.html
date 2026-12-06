@@ -10,7 +10,7 @@
   {{template "alerts" .}}
 
   <div class="config-grid">
-    <form method="post" action="/security/password" class="card config-card">
+    <form method="post" action="/security/password" class="card config-card" id="local-admin">
       <input type="hidden" name="csrf" value="{{.CSRF}}">
       <fieldset class="plain-fieldset">
         <legend>Local administrator</legend>

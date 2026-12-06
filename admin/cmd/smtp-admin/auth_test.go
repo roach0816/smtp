@@ -26,12 +26,13 @@ type fakeSecrets struct {
 	mu       sync.Mutex
 	data     map[string]map[string][]byte
 	versions map[string]int
+	created  map[string]string
 	writes   int
 }
 
 func newFakeKube(t *testing.T) (*kubeClient, *fakeSecrets) {
 	t.Helper()
-	store := &fakeSecrets{data: map[string]map[string][]byte{}, versions: map[string]int{}}
+	store := &fakeSecrets{data: map[string]map[string][]byte{}, versions: map[string]int{}, created: map[string]string{}}
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		store.mu.Lock()
 		defer store.mu.Unlock()
@@ -54,7 +55,7 @@ func newFakeKube(t *testing.T) (*kubeClient, *fakeSecrets) {
 			if !ok {
 				return respond(http.StatusNotFound, map[string]string{})
 			}
-			return respond(http.StatusOK, secretResource{Metadata: resourceMetadata{Name: name, ResourceVersion: strconv.Itoa(store.versions[name])}, Data: data})
+			return respond(http.StatusOK, secretResource{Metadata: resourceMetadata{Name: name, ResourceVersion: strconv.Itoa(store.versions[name]), CreationTimestamp: store.created[name]}, Data: data})
 		case http.MethodPost:
 			if _, exists := store.data[incoming.Metadata.Name]; exists {
 				return respond(http.StatusConflict, map[string]string{})

@@ -105,6 +105,158 @@ document.querySelectorAll('[data-dialog-open]').forEach((button) => {
   });
 });
 
+// Account dialog. The header is rendered with the page; the session details
+// are fetched fresh each time the dialog opens. Every value is inserted as
+// text, never as HTML, because names and groups come from the identity provider.
+const accountDialog = document.getElementById('account-dialog');
+const accountButton = document.querySelector('[data-account-open]');
+if (accountDialog && accountButton) {
+  const loading = accountDialog.querySelector('[data-account-loading]');
+  const failure = accountDialog.querySelector('[data-account-error]');
+  const details = accountDialog.querySelector('[data-account-details]');
+  const accountRows = accountDialog.querySelector('[data-account-rows="account"]');
+  const sessionRows = accountDialog.querySelector('[data-account-rows="session"]');
+  let latestRequest = 0;
+
+  const element = (tag, className, text) => {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  };
+  const addRow = (list, label, ...content) => {
+    const row = element('div');
+    const value = element('dd');
+    value.append(...content);
+    row.append(element('dt', 'muted', label), value);
+    list.append(row);
+  };
+
+  // Times use the zone chosen on the Configuration page when the browser
+  // knows it, and always name the zone so they are never ambiguous.
+  const dateFormatter = (zone) => {
+    const options = { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' };
+    try {
+      if (zone) return new Intl.DateTimeFormat('en-US', { ...options, timeZone: zone });
+    } catch (error) {
+      // Unknown zone: fall back to the browser's own.
+    }
+    return new Intl.DateTimeFormat('en-US', options);
+  };
+  const span = (milliseconds, withMinutes) => {
+    const minutes = Math.floor(milliseconds / 60000);
+    if (minutes < 60) return `${minutes}m`;
+    const hours = Math.floor(minutes / 60);
+    if (hours >= 48) return `${Math.floor(hours / 24)}d`;
+    return withMinutes && minutes % 60 ? `${hours}h ${minutes % 60}m` : `${hours}h`;
+  };
+  const ago = (date) => {
+    const elapsed = Date.now() - date.getTime();
+    return elapsed < 60000 ? 'just now' : `${span(elapsed, false)} ago`;
+  };
+  const until = (date) => {
+    const remaining = date.getTime() - Date.now();
+    if (remaining <= 0) return 'now';
+    return remaining < 60000 ? 'in under a minute' : `in ${span(remaining, true)}`;
+  };
+  const parseTime = (value) => {
+    const date = value ? new Date(value) : null;
+    return date && !Number.isNaN(date.getTime()) ? date : null;
+  };
+
+  const render = (info) => {
+    const format = dateFormatter(info.time_zone);
+    const sso = info.auth_source === 'oidc';
+    const provider = info.provider_name || 'single sign-on';
+    accountRows.replaceChildren();
+    sessionRows.replaceChildren();
+
+    addRow(accountRows, 'Role', info.role);
+    if (info.email) addRow(accountRows, 'Email', element('span', '', info.email));
+    addRow(accountRows, 'Sign-in method', sso ? `Single sign-on (${provider})` : 'Local password');
+    if (sso) {
+      const groups = Array.isArray(info.groups) ? info.groups : [];
+      const value = groups.length ? element('span', 'group-chips') : element('span', '', 'None sent');
+      groups.forEach((group) => value.append(element('span', 'group-chip', group)));
+      const note = info.recheck_minutes ? 'As of the last access check' : 'As of your last sign-in';
+      addRow(accountRows, 'Groups', value, element('span', 'account-note', note));
+    }
+    const created = parseTime(info.created_at);
+    if (created) addRow(accountRows, 'Account created', format.format(created));
+
+    const signedIn = parseTime(info.signed_in_at);
+    if (signedIn) {
+      addRow(sessionRows, 'Signed in', format.format(signedIn), ' ', element('span', 'muted relative', `· ${ago(signedIn)}`));
+    } else {
+      addRow(sessionRows, 'Signed in', 'Unknown');
+    }
+    const ends = parseTime(info.session_ends_at);
+    if (ends) {
+      const again = sso ? `Then sign in with ${provider} again.` : 'Then sign in with your password again.';
+      addRow(sessionRows, 'Session ends', format.format(ends), ' ', element('span', 'muted relative', `· ${until(ends)}`), element('span', 'account-note', again));
+    } else if (info.idle_timeout_days) {
+      const days = info.idle_timeout_days;
+      addRow(sessionRows, 'Session ends', `After ${days} day${days === 1 ? '' : 's'} without activity`);
+    }
+    if (sso) {
+      if (info.recheck_minutes) {
+        const checked = parseTime(info.access_checked_at);
+        const minutes = info.recheck_minutes;
+        addRow(sessionRows, 'Access checked', checked ? ago(checked) : 'Unknown',
+          element('span', 'account-note', `Re-checked with ${provider} every ${minutes} minute${minutes === 1 ? '' : 's'}.`));
+      } else {
+        addRow(sessionRows, 'Access checked', 'At sign-in only');
+      }
+    }
+    if (info.client_ip) addRow(sessionRows, 'Your address', element('code', 'account-ip', info.client_ip));
+  };
+
+  const load = async () => {
+    const request = latestRequest += 1;
+    loading.hidden = false;
+    failure.hidden = true;
+    details.hidden = true;
+    try {
+      const response = await fetch('/auth/session', { cache: 'no-store', credentials: 'same-origin', headers: { Accept: 'application/json' } });
+      if (response.status === 401) {
+        window.location.assign('/login');
+        return;
+      }
+      if (!response.ok) throw new Error(`session details returned ${response.status}`);
+      const info = await response.json();
+      if (request !== latestRequest) return;
+      render(info);
+      details.hidden = false;
+    } catch (error) {
+      if (request === latestRequest) failure.hidden = false;
+    } finally {
+      if (request === latestRequest) loading.hidden = true;
+    }
+  };
+
+  accountButton.addEventListener('click', () => {
+    if (accountDialog.showModal) accountDialog.showModal(); else accountDialog.setAttribute('open', '');
+    load();
+  });
+  accountDialog.addEventListener('click', (event) => {
+    if (event.target === accountDialog) accountDialog.close();
+  });
+  // Change password may link to the page already open; close the dialog so
+  // the form it scrolls to is not hidden behind it.
+  accountDialog.querySelectorAll('[data-account-close]').forEach((link) => {
+    link.addEventListener('click', () => accountDialog.close());
+  });
+}
+
+// Arriving from the Account dialog's Change password, start in the form.
+const focusPasswordForm = () => {
+  if (window.location.hash !== '#local-admin') return;
+  const field = document.querySelector('#local-admin input[type="password"]');
+  if (field) field.focus({ preventScroll: true });
+};
+focusPasswordForm();
+window.addEventListener('hashchange', focusPasswordForm);
+
 // Column charts. The server embeds the data as JSON; drawing here, at the
 // container's real width, keeps text and bars crisp on every screen size.
 const SVG_NS = 'http://www.w3.org/2000/svg';
